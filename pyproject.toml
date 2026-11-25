@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "3dprintervision"
+version = "0.1.0"
+description = "Read-only camera experiments for 3D printers"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "Pillow>=10"]
+
+[tool.setuptools.packages.find]
+include = ["printervision*"]
