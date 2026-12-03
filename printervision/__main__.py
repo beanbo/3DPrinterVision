@@ -6,7 +6,7 @@ import json
 import math
 from pathlib import Path
 
-from .pipeline import Analyzer
+from .pipeline import Analyzer, load_frame
 from .review import evaluate
 from .runner import collect, replay
 
@@ -49,8 +49,16 @@ def main(argv=None):
     review = sub.add_parser("evaluate", help="Compare detections with reviewed labels")
     review.add_argument("run", type=Path)
     review.add_argument("labels", type=Path)
+    photo = sub.add_parser("review-photo", help="Review an original completion photo for visible parts and tangled filament")
+    photo.add_argument("image", type=Path)
+    photo.add_argument("--calibration", type=Path, required=True, help="Directory with verified empty-bed references")
     args = parser.parse_args(argv)
 
+    if args.command == "review-photo":
+        row = {"kind": "completion_photo", "minute": 0, "frame": args.image.name}
+        result = Analyzer(args.calibration, 100).observe(row, load_frame(args.image))
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return
     if args.command == "evaluate":
         print(json.dumps(evaluate(args.run, args.labels), indent=2))
         return

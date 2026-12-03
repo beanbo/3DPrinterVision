@@ -14,6 +14,20 @@ from printervision.review import evaluate
 
 
 class PipelineTests(unittest.TestCase):
+    def test_completion_photo_cannot_confirm_the_next_live_frame(self):
+        analyzer = pipeline.Analyzer(None, max_gap=100)
+        shot = Image.new("RGB", (320, 180))
+        with patch.object(pipeline, "detect_spaghetti", return_value=pipeline.unavailable("Test")) as live:
+            for minute in range(3):
+                row = {"minute": minute, "time": f"2026-12-04T10:0{minute}:00+03:00"}
+                if minute == 1:
+                    row["kind"] = "completion_photo"
+                result = analyzer.observe(row, shot)
+                if minute == 1:
+                    self.assertEqual(result["kind"], "completion_photo")
+                    self.assertEqual(result["detectors"]["spaghetti"]["evidence"]["basis"], "single completion photo")
+        self.assertEqual([call.args[1] for call in live.call_args_list], [None, None])
+
     def test_collection_archives_the_exact_jpeg_used_for_inference(self):
         blob = BytesIO()
         Image.effect_noise((720, 405), 28).convert("RGB").save(blob, "JPEG", quality=73)

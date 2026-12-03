@@ -13,7 +13,7 @@ from PIL import Image
 
 from .detachment import active_print, detect_detachment, pose_distance
 from .occupancy import BedModel
-from .spaghetti import detect_spaghetti
+from .spaghetti import detect_spaghetti, review_spaghetti_photo
 from .telemetry import coordinates, same_print
 
 
@@ -103,7 +103,8 @@ class Analyzer:
 
     def observe(self, row: dict, image: Image.Image | None, error: str | None = None) -> dict:
         started = time.perf_counter()
-        prior = self.previous
+        completion_photo = row.get("kind") == "completion_photo"
+        prior = None if completion_photo else self.previous
         captured_at = parse_time(row.get("time"))
         minute = row["minute"]
         printer = row.get("printer")
@@ -111,7 +112,7 @@ class Analyzer:
                       and 0 < (captured_at - prior.captured_at).total_seconds() <= self.max_gap)
         prev_image = prior.image if contiguous else None
         prev_printer = prior.printer if contiguous else None
-        printing = active_print(printer)
+        printing = not completion_photo and active_print(printer)
         if not contiguous or not printing or not active_print(prev_printer) or not same_print(printer, prev_printer):
             self.print_history.clear()
         comparison = self._detachment_reference(printer, captured_at) if self.print_history else None
@@ -120,6 +121,10 @@ class Analyzer:
             comparison = prior
         if image is None:
             results = {name: unavailable(error or "No frame was captured") for name in DETECTORS}
+        elif completion_photo:
+            occupancy = self._run(self.bed.predict, image) if self.bed else unavailable("No empty-bed calibration")
+            results = {"occupancy": occupancy, "spaghetti": self._run(review_spaghetti_photo, image, occupancy),
+                       "detachment": unavailable("A completion photo has no comparable earlier pose")}
         else:
             results = {
                 "occupancy": self._run(self.bed.predict, image, printer, prior.empty_view if contiguous else None)
@@ -132,14 +137,19 @@ class Analyzer:
                 results["detachment"].setdefault("evidence", {})["compared_minute"] = comparison.minute
         evidence = results["occupancy"].get("evidence", {})
         empty_view = evidence if evidence.get("empty_view") else None
-        self.previous = PreviousFrame(image, printer, captured_at, minute, empty_view) if image is not None and captured_at else None
+        self.previous = None
+        if image is not None and captured_at and not completion_photo:
+            self.previous = PreviousFrame(image, printer, captured_at, minute, empty_view)
         if printing and self.previous:
             self.print_history.append(self.previous)
         else:
             self.print_history.clear()
-        return {"time": row.get("time"), "minute": minute, "frame": row.get("frame"), "printer": printer,
-                "camera_bytes": row.get("camera_bytes"), "capture_ms": row.get("capture_ms"),
-                "analysis_ms": round((time.perf_counter() - started) * 1000, 3), "detectors": results}
+        observation = {"time": row.get("time"), "minute": minute, "frame": row.get("frame"), "printer": printer,
+                       "camera_bytes": row.get("camera_bytes"), "capture_ms": row.get("capture_ms"),
+                       "analysis_ms": round((time.perf_counter() - started) * 1000, 3), "detectors": results}
+        if completion_photo:
+            observation["kind"] = "completion_photo"
+        return observation
 
 
 class ObservationLog:

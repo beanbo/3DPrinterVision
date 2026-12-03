@@ -62,6 +62,14 @@ For textured plates, a surveyed full view can also list `empty_chroma_samples` f
 
 ## Review
 
+To review a completion photo, use the original camera image and the matching bed calibration.
+
+```powershell
+python -m printervision review-photo PHOTO.jpg --calibration local/calibration
+```
+
+In this mode, the spaghetti detector looks for irregular strands with repeated gaps showing the plate in neighbouring image windows. A candidate includes the evidence rectangle (`region_px`) in the reported `image_size` and is marked `single completion photo`. An inconclusive view is reported when the plate or nearby exposed surface cannot be identified. For batch review, tag each such source row with `"kind":"completion_photo"` before replay. Live monitoring requires two comparable frames of an active print.
+
 Review the original images or neighboring frames and write human labels in a JSON Lines file. Use `present` or `absent` for the named condition. Use `unknown` when the frame is inconclusive.
 
 ```jsonl
