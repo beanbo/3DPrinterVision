@@ -7,6 +7,8 @@ import math
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from .telemetry import fresh, same_print
+
 
 _SIZE = (480, 270)
 # Mask the rails, side panel, and printed markings on the front edge of the plate.
@@ -21,8 +23,7 @@ _CANDIDATE = 0.50
 def _height(printer: dict | None) -> tuple[float | None, str]:
     if not printer or printer.get("connected") is not True:
         return None, "Printer state unavailable"
-    age = printer.get("last_message_age")
-    if type(age) not in (int, float) or not math.isfinite(age) or not 0 <= age <= 15:
+    if not fresh(printer):
         return None, "Printer state is stale"
     state = printer.get("native_state") or printer.get("state")
     if printer.get("status") != 2 or state != "printing":
@@ -113,12 +114,19 @@ def detect_spaghetti(
     if features is None:
         return {"status": "unavailable", "score": None, "reason": "Camera view is dark, obscured or uncalibrated"}
     score, evidence = _score(*features)
-    if score >= _CANDIDATE and previous is not None and previous_printer:
-        old_z, _ = _height(previous_printer)
-        if old_z is not None and abs(z - old_z) <= 6 and printer.get("filename") == previous_printer.get("filename"):
-            old_features = _features(previous, old_z)
-            if old_features is not None:
-                evidence["previous_score"] = _score(*old_features)[0]
-    candidate = score >= _CANDIDATE
-    return {"status": "candidate" if candidate else "clear", "score": score, "evidence": evidence,
-            "reason": "Dense narrow ridges cross several directions" if candidate else "No strong tangled-strand pattern"}
+    if score < _CANDIDATE:
+        return {"status": "clear", "score": score, "evidence": evidence, "reason": "No strong tangled-strand pattern"}
+    old_z, _ = _height(previous_printer)
+    if (previous is not None and previous.size == image.size and old_z is not None and abs(z - old_z) <= 6
+            and same_print(printer, previous_printer)):
+        old_features = _features(previous, old_z)
+        if old_features is not None:
+            old_score, old_evidence = _score(*old_features)
+            evidence["previous_score"] = old_score
+            if old_score >= _CANDIDATE:
+                region, old_region = evidence["region"], old_evidence["region"]
+                if max(abs(region[i] - old_region[i]) for i in (0, 1)) <= _STRIDE:
+                    return {"status": "candidate", "score": score, "evidence": evidence,
+                            "reason": "A tangled-strand pattern persists in the same area"}
+    return {"status": "unavailable", "score": None, "evidence": {**evidence, "frame_score": score},
+            "reason": "A tangled-strand pattern needs a second comparable view"}

@@ -51,6 +51,14 @@ class SpaghettiTests(unittest.TestCase):
             draw.line((x, 202, x, 263), fill=166, width=2)
         self.assertEqual(detect_spaghetti(image, None, PRINTING, None)["status"], "clear")
 
+    def test_single_frame_or_previous_job_cannot_confirm_a_tangle(self):
+        image = _tangle()
+        for previous, printer in ((None, None), (_plate(), PRINTING),
+                                  (image, {**PRINTING, "filename": "other.gcode"})):
+            result = detect_spaghetti(image, previous, PRINTING, printer)
+            self.assertEqual(result["status"], "unavailable")
+            self.assertIn("frame_score", result["evidence"])
+
     def test_unusable_inputs_abstain(self):
         image = _tangle()
         for printer in (None, {**PRINTING, "status": 1}, {**PRINTING, "last_message_age": 20},

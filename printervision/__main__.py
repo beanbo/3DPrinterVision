@@ -22,6 +22,8 @@ def _analysis_options(parser):
     parser.add_argument("--calibration", type=Path, help="Directory with verified empty-bed references")
     parser.add_argument("--max-gap-seconds", type=_positive, default=100,
                         help="Maximum gap for a temporal comparison (default: 100)")
+    parser.add_argument("--detachment-lookback-seconds", type=_positive,
+                        help="Look back over up to four continuous samples for a similar pose (default: max gap)")
 
 
 def main(argv=None):
@@ -52,7 +54,7 @@ def main(argv=None):
     if args.command == "evaluate":
         print(json.dumps(evaluate(args.run, args.labels), indent=2))
         return
-    analyzer = Analyzer(args.calibration, args.max_gap_seconds)
+    analyzer = Analyzer(args.calibration, args.max_gap_seconds, args.detachment_lookback_seconds)
     if args.command == "collect":
         if args.interval_seconds <= 0:
             parser.error("--interval-seconds must be positive")

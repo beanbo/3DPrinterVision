@@ -14,6 +14,39 @@ from printervision.review import evaluate
 
 
 class PipelineTests(unittest.TestCase):
+    def test_collection_archives_the_exact_jpeg_used_for_inference(self):
+        blob = BytesIO()
+        Image.effect_noise((720, 405), 28).convert("RGB").save(blob, "JPEG", quality=73)
+        original = blob.getvalue()
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "frames").mkdir()
+            with patch.object(runner, "printer_status", return_value=None), \
+                    patch.object(runner, "capture", return_value=(original, len(original), 1)):
+                row, live, error = runner._sample("unused", root, 0)
+            self.assertIsNone(error)
+            path = root / row["frame"]
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(pipeline.load_frame(path).tobytes(), live.tobytes())
+
+    def test_detachment_uses_a_recent_matching_pose_inside_the_same_continuous_job(self):
+        analyzer = pipeline.Analyzer(None, max_gap=100, detachment_lookback=180)
+        shot = Image.new("RGB", (320, 180))
+        def observe(minute, x, job, image=shot):
+            printer = {"connected": True, "last_message_age": 0, "status": 2, "state": "printing",
+                       "filename": "same.gcode", "uuid": job, "current_layer": minute + 1,
+                       "head": {"x": x, "y": 45, "z": 8}}
+            row = {"minute": minute, "time": f"2026-11-25T10:{minute:02}:00+03:00", "printer": printer}
+            return analyzer.observe(row, image)["detectors"]["detachment"]
+        observe(0, 0, "a")
+        observe(1, 180, "a")
+        self.assertEqual(observe(2, 1, "a")["evidence"]["compared_minute"], 0)
+        self.assertEqual(observe(3, 0, "b")["status"], "unavailable")
+        observe(4, 180, "b")
+        observe(5, 0, "b", None)
+        self.assertNotIn("compared_minute", observe(6, 0, "b").get("evidence", {}))
+        self.assertNotIn("compared_minute", observe(9, 0, "b").get("evidence", {}))
+
     def test_temporal_analysis_uses_only_contiguous_frames(self):
         analyzer = pipeline.Analyzer(None, max_gap=100)
         shot = Image.new("RGB", (32, 18))

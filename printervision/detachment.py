@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from .telemetry import coordinates, fresh, same_print
+
 
 SIZE = (320, 180)
 MIN_REGION_PIXELS = 45
@@ -29,22 +31,20 @@ def _result(status: str, reason: str, score: float | None = None, **evidence) ->
     return result
 
 
-def _printing(printer: dict | None) -> bool:
-    if not printer or printer.get("connected") is not True or printer.get("status") != 2:
+def active_print(printer: dict | None) -> bool:
+    if not fresh(printer) or printer.get("status") != 2:
         return False
-    age = printer.get("last_message_age")
     state = printer.get("native_state") or printer.get("state")
     layer = printer.get("current_layer")
-    return (type(age) in (int, float) and 0 <= age <= 15 and state == "printing"
-            and type(layer) is int and layer >= 1 and bool(printer.get("filename")))
+    return state == "printing" and type(layer) is int and layer >= 1 and bool(printer.get("filename"))
 
 
-def _coordinates(printer: dict) -> tuple[float, float, float] | None:
-    head = printer.get("head") or {}
-    values = [head.get(axis) for axis in "xyz"]
-    if all(type(value) in (float, int) and math.isfinite(value) for value in values):
-        return tuple(values)
-    return None
+def pose_distance(head: tuple, old_head: tuple) -> float | None:
+    xy = math.dist(head[:2], old_head[:2])
+    dz = abs(head[2] - old_head[2])
+    if xy > 40 or dz > 2.4 or max(head[2], old_head[2]) > 42:
+        return None
+    return xy + 6 * dz
 
 
 def _frame(image: Image.Image) -> np.ndarray:
@@ -138,22 +138,18 @@ def _regions(old: np.ndarray, new: np.ndarray, bed: np.ndarray, changed: np.ndar
 def detect_detachment(image: Image.Image, previous: Image.Image | None, printer: dict | None,
                       previous_printer: dict | None) -> dict:
     """Require a stable view and look for loss of an existing foreground silhouette."""
-    if not _printing(printer) or not _printing(previous_printer) or previous is None:
+    if not active_print(printer) or not active_print(previous_printer) or previous is None:
         return _result("unavailable", "Two frames from an active print with fresh telemetry are required")
-    same_job = printer["filename"] == previous_printer["filename"]
-    for key in ("uuid", "job_id"):
-        if printer.get(key) and previous_printer.get(key) and printer[key] != previous_printer[key]:
-            same_job = False
-    if not same_job or printer["current_layer"] < previous_printer["current_layer"]:
+    if not same_print(printer, previous_printer):
         return _result("unavailable", "The frames do not belong to the same print")
     if image.size != previous.size or not image.height or abs(image.width / image.height - 16 / 9) > 0.04:
         return _result("unavailable", "The CC2 camera framing changed")
-    head, old_head = _coordinates(printer), _coordinates(previous_printer)
+    head, old_head = coordinates(printer), coordinates(previous_printer)
     if head is None or old_head is None:
         return _result("unavailable", "Toolhead position is unavailable")
     xy = math.dist(head[:2], old_head[:2])
     dz = abs(head[2] - old_head[2])
-    if xy > 40 or dz > 2.4 or max(head[2], old_head[2]) > 42:
+    if pose_distance(head, old_head) is None:
         return _result("unavailable", "Toolhead or bed position changed too much", xy_mm=round(xy, 2), z_mm=round(dz, 2))
 
     old, new = _frame(previous), _frame(image)
@@ -183,12 +179,21 @@ def detect_detachment(image: Image.Image, previous: Image.Image | None, printer:
         return [round(v * (image.width / SIZE[0] if i % 2 == 0 else image.height / SIZE[1]))
                 for i, v in enumerate(region.box)]
 
+    def carriage_crossed(region: Region) -> bool:
+        # A local head pass can move its shadow while most of the upper frame stays still.
+        left, _, right, _ = region.box
+        x0, x1 = max(0, left - 12), min(SIZE[0], right + 12)
+        band = new[32:105, x0:x1, 0] - old[32:105, x0:x1, 0]
+        return float(np.mean(abs(band - np.median(upper)) > 18)) > 0.12
+
     for source in sorted(lost, key=lambda region: region.count, reverse=True):
         for destination in gained:
             distance = math.dist(source.center, destination.center)
             ratio = destination.count / source.count
             color_error = float(np.linalg.norm(source.color + offset - destination.color))
             if 7 <= distance <= 105 and 0.4 <= ratio <= 2.5 and color_error <= 28:
+                if carriage_crossed(source) or carriage_crossed(destination):
+                    return _result("unavailable", "Carriage motion crosses the apparent displacement", from_box=pixels(source))
                 score = min(0.99, 0.66 + source.count / 1100 + (28 - color_error) / 185)
                 return _result("candidate", "Similar foreground disappeared and reappeared elsewhere", round(score, 3),
                                from_box=pixels(source), to_box=pixels(destination), alignment=list(shift))
@@ -196,7 +201,7 @@ def detect_detachment(image: Image.Image, previous: Image.Image | None, printer:
         source = max(lost, key=lambda region: region.count)
         x0, y0, x1, y1 = source.box
         if source.count >= 90 and source.contrast >= 32 and min(x1 - x0, y1 - y0) >= 7:
-            if xy > 20 or optical_change > 0.18:
+            if xy > 20 or optical_change > 0.18 or carriage_crossed(source):
                 return _result("unavailable", "A single disappearing region needs a more stable toolhead view",
                                from_box=pixels(source), alignment=list(shift))
             score = min(0.86, 0.56 + source.count / 1600 + (source.contrast - 32) / 230)

@@ -3,13 +3,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from .telemetry import coordinates, fresh
+
 
 SIZE = (320, 180)
+PROFILE = np.arange(-4, 5)
 
 
 @dataclass(frozen=True)
@@ -24,9 +28,18 @@ class Reference:
     name: str
     frame: Frame
     rows: np.ndarray
-    cols: np.ndarray
+    mask: np.ndarray
+    markings: np.ndarray
     sampled_rows: np.ndarray
     sampled_cols: np.ndarray
+    rim_y: np.ndarray
+    rim_x: np.ndarray
+    rim_profiles: np.ndarray
+    polygon: np.ndarray
+    back: int
+    depth: int
+    z_range: tuple[float, float] | None
+    full_bed: bool
 
 
 def _frame(image: Image.Image) -> Frame:
@@ -41,6 +54,31 @@ def _frame(image: Image.Image) -> Frame:
     return Frame(tone, chroma, mark)
 
 
+def _profiles(tone: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+    levels = tone[ys[:, None] + PROFILE, xs[:, None]]
+    centered = levels - levels.mean(axis=1, keepdims=True)
+    return centered / np.maximum(8, np.linalg.norm(centered, axis=1, keepdims=True))
+
+
+def _rim_samples(tone: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    # Search close to both visible boundaries for repeatable vertical edge profiles.
+    ys, xs = [], []
+    for x in range(6, SIZE[0] - 6, 8):
+        column = np.flatnonzero(mask[:, x])
+        if not len(column):
+            continue
+        for boundary in (column[0], column[-1]):
+            if not 6 <= boundary < SIZE[1] - 6:
+                continue
+            band = np.arange(max(5, boundary - 6), min(SIZE[1] - 5, boundary + 7))
+            contrast = abs(tone[band + 2, x] - tone[band - 2, x])
+            index = np.argmax(contrast)
+            if contrast[index] >= 7:
+                ys.append(band[index])
+                xs.append(x)
+    return np.asarray(ys, dtype=int), np.asarray(xs, dtype=int)
+
+
 def _reference(path: Path, item: dict) -> Reference:
     with Image.open(path / item["file"]) as image:
         width, height = image.size
@@ -49,45 +87,63 @@ def _reference(path: Path, item: dict) -> Reference:
     mask = Image.new("L", SIZE)
     ImageDraw.Draw(mask).polygon(points, fill=255)
     rows, cols = np.nonzero(np.asarray(mask))
-    sampled = (rows % 3 == 0) & (cols % 4 == 0)
-    if sampled.sum() < 120:
+    if len(rows) < 1440:
         raise ValueError(f"Reference region is too small: {item['file']}")
-    return Reference(item["file"], frame, rows, cols, rows[sampled], cols[sampled])
+    sampled = (rows % 4 == 0) & (cols % 4 == 0)
+    mask = np.asarray(mask, dtype=bool)
+    bright = Image.fromarray(((frame.tone > 145) & mask).astype(np.uint8))
+    markings = np.asarray(bright.filter(ImageFilter.MaxFilter(13)), dtype=bool)
+    rim_y, rim_x = _rim_samples(frame.tone, mask)
+    limits = item.get("z_range")
+    if limits is not None:
+        if (not isinstance(limits, list) or len(limits) != 2 or
+                not all(type(v) in (float, int) and math.isfinite(v) for v in limits) or limits[0] > limits[1]):
+            raise ValueError(f"Invalid z_range: {item['file']}")
+        limits = tuple(limits)
+    full_bed = item.get("full_bed", False)
+    if type(full_bed) is not bool:
+        raise ValueError(f"Invalid full_bed flag: {item['file']}")
+    return Reference(item["file"], frame, rows, mask, markings, rows[sampled], cols[sampled],
+                     rim_y, rim_x, _profiles(frame.tone, rim_y, rim_x), np.asarray(points),
+                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed)
 
 
-def _shifted(rows: np.ndarray, shift: int) -> tuple[np.ndarray, np.ndarray]:
-    projected = rows + shift
-    return projected, (projected >= 0) & (projected < SIZE[1])
+def _project(rows: np.ndarray, reference: Reference, back: int, front: int) -> np.ndarray:
+    # Perspective makes the near edge travel farther in the image than the far edge.
+    return rows + np.rint(back + (front - back) * (rows - reference.back) / reference.depth).astype(int)
 
 
-def _align(frame: Frame, reference: Reference) -> tuple[float, int]:
+def _align(frame: Frame, reference: Reference) -> tuple[float, int, int, float]:
     rows, cols = reference.sampled_rows, reference.sampled_cols
-    best: tuple[float, int] = (float("inf"), 0)
-    shifts = range(-13, 32)
+    best = (float("inf"), 0, 0, 0.0)
     anchored = frame.mark is not None and reference.frame.mark is not None
-    if frame.mark is not None and not anchored:
-        return best
     if anchored:
         predicted = round(frame.mark - reference.frame.mark)
-        shifts = range(max(-13, predicted - 4), min(32, predicted + 5))
-    for shift in shifts:
-        moved, visible = _shifted(rows, shift)
-        if visible.mean() < 0.72:
-            continue
-        rr, yy, xx = rows[visible], moved[visible], cols[visible]
-        expected, actual = reference.frame.tone[rr, xx], frame.tone[yy, xx]
-        exposure = np.median(actual - expected)
-        if abs(exposure) > 55:
-            continue
-        tone_error = np.abs(actual - expected - exposure)
-        colors = frame.chroma[yy, xx] - reference.frame.chroma[rr, xx]
-        chroma_error = np.abs(colors - np.median(colors, axis=0)).max(axis=1)
-        errors = tone_error + chroma_error * 0.25
-        # A partly occupied plate may still align using its visible background.
-        shift_error = abs(shift - predicted) * 0.5 if anchored else abs(shift) * 0.075
-        cost = float(np.median(errors) + np.quantile(errors, 0.73) * 0.24 + shift_error)
-        if cost < best[0]:
-            best = (cost, shift)
+        fronts = range(predicted - 2, predicted + 3, 2)
+    else:
+        fronts = (-8, -4, 0, 4, 8)
+    for front in fronts:
+        for back in {0, round(front * 0.3), round(front * 0.6)}:
+            moved = _project(rows, reference, back, front)
+            visible = (moved >= 0) & (moved < SIZE[1])
+            if visible.mean() < 0.6:
+                continue
+            rr, yy, xx = rows[visible], moved[visible], cols[visible]
+            expected, actual = reference.frame.tone[rr, xx], frame.tone[yy, xx]
+            exposure = np.median(actual - expected)
+            if abs(exposure) > 55:
+                continue
+            errors = np.abs(actual - expected - exposure)
+            rim_y = _project(reference.rim_y, reference, back, front)
+            use = (rim_y >= 4) & (rim_y < SIZE[1] - 4)
+            support = 0.0
+            if np.count_nonzero(use) >= 5:
+                profiles = _profiles(frame.tone, rim_y[use], reference.rim_x[use])
+                support = float(np.mean((profiles * reference.rim_profiles[use]).sum(axis=1) > 0.7))
+            cost = float(np.median(errors) + 0.20 * np.quantile(errors, 0.72) + 0.05 * abs(exposure)
+                         + 0.08 * (abs(front) + abs(back)) + 8 * (1 - support))
+            if cost < best[0]:
+                best = (cost, back, front, support)
     return best
 
 
@@ -131,44 +187,123 @@ class BedModel:
         settings = self.calibration_dir / "model.json"
         if settings.exists():
             self.threshold = float(json.loads(settings.read_text(encoding="utf-8-sig")).get("threshold", self.threshold))
+        if not 0 < self.threshold <= 1:
+            raise ValueError("Occupancy threshold must be in (0, 1]")
 
-    def predict(self, image: Image.Image) -> dict:
-        if abs(image.width / image.height - 16 / 9) > 0.05:
-            return {"status": "unavailable", "score": None, "reason": "Unexpected camera aspect ratio"}
-        frame = _frame(image)
-        if float(np.quantile(frame.tone, 0.85)) < 24:
-            return {"status": "unavailable", "score": None, "reason": "The frame is too dark"}
-        candidates = [(_align(frame, ref), ref) for ref in self.references]
-        (cost, shift), reference = min(candidates, key=lambda candidate: candidate[0][0])
-        # With the plate marking located, changing head shadows need not invalidate the pose.
-        fit_limit = 30 if frame.mark is not None and reference.frame.mark is not None else 24
-        if cost > fit_limit:
+    def _match(self, frame: Frame, z: float | None):
+        candidates = []
+        for ref in self.references:
+            registration = _align(frame, ref)
+            matches_z = ref.z_range is None or (type(z) in (int, float) and ref.z_range[0] <= z <= ref.z_range[1])
+            # At transitions telemetry can lead or lag the JPEG. A strong optical match
+            # can still locate a visible part, but cannot certify clearance at another pose.
+            if matches_z or (registration[0] <= 18 and registration[3] >= 0.65):
+                candidates.append((registration[0] + (0 if matches_z else 4), registration, ref, matches_z))
+        return min(candidates, key=lambda candidate: candidate[0]) if candidates else None
+
+    def _compare(self, frame: Frame, size: tuple[int, int], reference: Reference, registration: tuple) -> dict:
+        cost, back, front, support = registration
+        if cost > 35 and (support < 0.4 or cost > 48):
             return {"status": "unavailable", "score": None, "reason": "The bed does not match a calibrated view",
                     "evidence": {"fit": round(cost, 2) if np.isfinite(cost) else None}}
 
-        rows, cols = reference.rows, reference.cols
-        moved, visible = _shifted(rows, shift)
-        rr, yy, xx = rows[visible], moved[visible], cols[visible]
+        # Inverse-map target rows so stretching the surface does not tear narrow components apart.
+        scale = 1 + (front - back) / reference.depth
+        if scale <= 0:
+            return {"status": "unavailable", "score": None, "reason": "Invalid projected bed geometry"}
+        source_y = np.rint(reference.back + (np.arange(SIZE[1]) - reference.back - back) / scale).astype(int)
+        valid = (source_y >= 0) & (source_y < SIZE[1])
+        surface = reference.mask[np.clip(source_y, 0, SIZE[1] - 1)] & valid[:, None]
+        yy, xx = np.nonzero(surface)
+        if len(yy) < 120:
+            return {"status": "unavailable", "score": None, "reason": "Insufficient visible bed area"}
+        rr = source_y[yy]
         actual = frame.tone[yy, xx]
         expected = reference.frame.tone[rr, xx]
         if np.quantile(actual, 0.7) < 22 or np.median(actual) < max(12, np.median(expected) * 0.27):
             return {"status": "unavailable", "score": None, "reason": "The bed is too dark"}
         signed = actual - expected
-        tone = abs(signed - np.median(signed))
+        tone = signed - np.median(signed)
         colors = frame.chroma[yy, xx] - reference.frame.chroma[rr, xx]
-        chroma = np.abs(colors - np.median(colors, axis=0)).max(axis=1)
-        limit = max(14.0, 3.6 * float(np.median(tone)))
+        saturation = np.abs(frame.chroma[yy, xx]).max(axis=1)
+        neutral = (saturation < 23) & (np.abs(reference.frame.chroma[rr, xx]).max(axis=1) < 23)
+        enough_neutral = np.count_nonzero(neutral) >= 60
+        bias = np.median(colors[neutral], axis=0) if enough_neutral else 0
+        chroma = np.abs(colors - bias).max(axis=1)
+        color_noise = float(np.median(chroma[neutral])) if enough_neutral else 5
+        pigment = (chroma > max(17, 4 * color_noise)) & (saturation > 23)
+        limit = max(18.0, 3.6 * float(np.median(abs(tone))))
+        carriage = frame.tone[25:81] - reference.frame.tone[25:81]
+        carriage_change = float(np.mean(abs(carriage - np.median(carriage)) > 22))
+        foreground = (tone > limit) & (actual > 90)
+        if carriage_change < 0.10:
+            foreground |= tone < -limit
+        foreground &= ~reference.markings[rr, xx]
         mask = np.zeros((SIZE[1], SIZE[0]), dtype=bool)
-        mask[yy, xx] = (tone > limit) | ((chroma > 13) & (tone > 5))
+        mask[yy, xx] = pigment
+        colored = _clusters(mask)
+        mask[yy, xx] |= foreground
         blobs = _clusters(mask)
-        largest = blobs[0][0] if blobs else 0
-        second = blobs[1][0] if len(blobs) > 1 else 0
-        score = (largest + second * 0.45) / len(rr)
-        present = score >= self.threshold
-        scale_x, scale_y = image.width / SIZE[0], image.height / SIZE[1]
-        return {"status": "candidate" if present else "clear", "score": round(score, 5),
-                "reason": "A connected region differs from the empty bed" if present else "The visible area resembles an empty bed",
-                "evidence": {"reference": reference.name, "fit": round(cost, 2), "shift_px": round(shift * scale_y),
-                             "coverage": round(float(visible.mean()), 3), "threshold": self.threshold,
-                             "regions": [[round(x0 * scale_x), round(y0 * scale_y), round(x1 * scale_x), round(y1 * scale_y)]
-                                         for _, (x0, y0, x1, y1) in blobs[:4]]}}
+        score = sum(size * weight for (size, _), weight in zip(blobs[:2], (1, 0.45))) / len(rr)
+        color_present = bool(colored and colored[0][0] >= max(15, len(rr) * 0.0015))
+        scale_x, scale_y = size[0] / SIZE[0], size[1] / SIZE[1]
+        poly_y = _project(reference.polygon[:, 1], reference, back, front)
+        moved = _project(reference.rows, reference, back, front)
+        coverage = float(np.mean((moved >= 0) & (moved < SIZE[1])))
+        evidence = {"reference": reference.name, "fit": round(cost, 2), "rim_support": round(support, 3),
+                    "shift_px": round(front * scale_y),
+                    "rear_shift_px": round(back * scale_y), "coverage": round(coverage, 3),
+                    "full_bed": reference.full_bed, "threshold": self.threshold,
+                    "polygon": [[round(float(x) * scale_x), round(float(y) * scale_y)]
+                                for x, y in zip(reference.polygon[:, 0], poly_y)],
+                    "regions": [[round(x0 * scale_x), round(y0 * scale_y), round(x1 * scale_x), round(y1 * scale_y)]
+                                for _, (x0, y0, x1, y1) in (colored if color_present else blobs)[:4]]}
+        result = {"status": "unavailable", "score": None, "evidence": evidence}
+        settled = cost < 8 and support >= 0.8 and carriage_change < 0.05
+        area_threshold = self.threshold / 6 if settled else self.threshold
+        evidence.update(area_threshold=round(area_threshold, 5), surface_score=round(score, 5))
+        if color_present or score >= area_threshold:
+            evidence["signal"] = "pigment" if color_present else "brightness"
+            return {**result, "status": "candidate", "score": round(score, 5),
+                    "reason": "A connected region differs from the empty bed"}
+        if (not reference.full_bed or np.min(poly_y) <= 0 or np.max(poly_y) >= SIZE[1] - 1
+                or np.min(reference.polygon[:, 0]) <= 0 or np.max(reference.polygon[:, 0]) >= SIZE[0] - 1):
+            return {**result, "reason": "Only part of the printable bed is verified visible"}
+        # A small unclassified change (including on a bed marking) must still veto clearance.
+        mask[yy, xx] = (abs(tone) > 14) | (chroma > 12)
+        local_change = Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(2))
+        if (blobs or cost > 12 or support < 0.65 or carriage_change > 0.07 or abs(np.median(signed)) > 22
+                or np.max(np.asarray(local_change)) > 115 or np.quantile(abs(tone), 0.97) > 22):
+            return {**result, "reason": "The whole bed cannot be confirmed unobstructed"}
+        evidence["empty_surface"] = True
+        return {**result, "reason": "Waiting for a second comparable full-bed view"}
+
+    def predict(self, image: Image.Image, printer: dict | None = None, previous_empty: dict | None = None) -> dict:
+        if abs(image.width / image.height - 16 / 9) > 0.05:
+            return {"status": "unavailable", "score": None, "reason": "Unexpected camera aspect ratio"}
+        frame = _frame(image)
+        low, high = np.quantile(frame.tone[78:174, 12:307], (0.10, 0.95))
+        if high < 28 or (high < 70 and high - low < 12):
+            return {"status": "unavailable", "score": None, "reason": "Insufficient light or visible bed contrast"}
+        printer = printer or {}
+        is_fresh = fresh(printer)
+        head = printer.get("head") if isinstance(printer.get("head"), dict) else {}
+        match = self._match(frame, head.get("z") if is_fresh else None)
+        if match is None:
+            return {"status": "unavailable", "score": None, "reason": "No reference for the current bed height"}
+        _, registration, reference, matches_z = match
+        result = self._compare(frame, image.size, reference, registration)
+        evidence = result.get("evidence", {})
+        if not evidence.get("empty_surface"):
+            return result
+        pose = coordinates(printer)
+        idle = printer.get("status_name") == "Idle" and not any(
+            printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
+        if not matches_z or not is_fresh or not idle or printer.get("light") != 1 or pose is None:
+            return {**result, "reason": "A fresh illuminated idle pose is required to confirm an empty bed"}
+        evidence.update(empty_view=True, pose=pose, job=printer.get("uuid") or printer.get("filename"))
+        if (previous_empty and previous_empty.get("empty_view") and previous_empty["reference"] == reference.name
+                and previous_empty["job"] == evidence["job"] and math.dist(previous_empty["pose"], pose) <= 0.5):
+            return {**result, "status": "clear", "score": evidence["surface_score"],
+                    "reason": "Two comparable unobstructed full-bed views match the empty reference"}
+        return result

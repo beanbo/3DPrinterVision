@@ -99,7 +99,8 @@ def _sample(host: str, output: Path, number: int) -> tuple[dict, Image.Image | N
     relative = Path("frames") / f"{number:05d}.jpg"
     destination = output / relative
     temporary = destination.with_suffix(".tmp")
-    image.save(temporary, format="JPEG", quality=88)
+    # A replay must decode the same JPEG that the live detector saw.
+    temporary.write_bytes(jpeg)
     temporary.replace(destination)
     row["frame"] = relative.as_posix()
     return row, image, None

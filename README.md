@@ -6,11 +6,11 @@ Local computer vision for a 3D printer camera. The first adapter supports the El
 
 | Detector | Evidence | When it abstains |
 | --- | --- | --- |
-| Bed occupancy | A connected region differs from verified empty-bed references | Calibration is missing, the view changes, or the bed is too dark |
-| Spaghetti | A dense local cluster of thin, irregular ridges in different directions | The printer is idle, telemetry is stale, or the working area is poorly visible |
-| Detachment | A foreground region disappears or moves between comparable frames of the same print | View, bed height, lighting, or toolhead position changes too much |
+| Bed occupancy | Visible material differs from an empty reference registered against the plate perimeter | Poor light, an unverified section of the bed, or an unconfirmed empty view |
+| Spaghetti | A local cluster of irregular ridges persists in the same area in two successive frames | An isolated pattern, stale telemetry, or poor visibility |
+| Detachment | A foreground region disappears or moves between comparable poses in the same print | View, lighting, or carriage motion obscures the apparent displacement |
 
-All detectors run on CPU with NumPy and Pillow. A `candidate` is a frame to review. `clear` means that detector found no matching pattern in the available evidence. `unavailable` records why it could not make a comparison. Scores are heuristic and have no probability interpretation.
+All detectors run on CPU with NumPy and Pillow. A `candidate` is a frame to review. For occupancy, `clear` requires two fresh, consecutive illuminated idle views of the entire printable area in the same pose. For the other detectors it means the observed frames showed no matching failure pattern. `unavailable` records the reason for an inconclusive decision. Scores are heuristic.
 
 The current one-minute interval provides a low-load record. Short failures can happen between samples, and normal motion may make successive frames unsuitable for comparison. Confirmed examples and false alarms should be reviewed by print, since adjacent frames share the same conditions. The first spaghetti prototype has been exercised on a historical failure clip and normal frames. The detachment prototype has synthetic motion checks and still needs labeled physical examples.
 
@@ -36,6 +36,8 @@ python -m printervision watch PATH_TO_CAPTURE runs/shadow --calibration local/ca
 python -m printervision replay PATH_TO_CAPTURE runs/replay --calibration local/calibration
 ```
 
+For detachment, `--detachment-lookback-seconds 180` allows a closer toolhead pose from the last four continuous samples of the same print. The default uses the configured maximum gap (100 seconds). A missing frame, a long gap, or a job change resets the history. The evidence records the selected sample number.
+
 Each run gets its own directory. `results.jsonl` stores frame paths, printer context, decisions, and timing. `status.json` summarizes counts and the latest sample. A capture run stores JPEGs under `frames/`. An analysis of an existing capture uses its original frame paths, resolved against the source directory reported in the status file.
 
 ## Empty-bed references
@@ -44,11 +46,13 @@ Create `local/calibration/refs.json` and place the corresponding images in that 
 
 ```json
 [
-  {"file":"empty-bed.png","polygon":[[36,209],[178,166],[582,183],[326,311],[57,312]]}
+  {"file":"empty-bed.png","polygon":[[36,209],[178,166],[582,183],[326,311],[57,312]],"z_range":[0,45],"full_bed":false}
 ]
 ```
 
-Use a visually verified empty plate for each relevant camera, sheet, and bed position. The lowered parking position after a print can need its own reference. Keep the camera and lighting arrangement consistent with your captures. With no calibration, the other two detectors can still run.
+Use a visually verified empty reference for each relevant sheet and pose, including the lowered parking position. The polygon follows the visible printable surface in reference-image pixels. Optional `z_range` gives the expected Z interval in millimetres. Telemetry and optical alignment can differ while the bed moves. A strong visual match can still locate visible material during that transition.
+
+Set `full_bed` to `true` only for an unobstructed pose whose polygon covers the entire printable footprint, including its corners, inside the frame. Partial and legacy references (the default) can identify a part anywhere they see it. An apparently empty partial view produces `unavailable`. The logged `polygon` and `regions` are in input-image pixels. They show the projected surface and the evidence for the decision.
 
 ## Review
 
