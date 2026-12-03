@@ -52,7 +52,13 @@ Create `local/calibration/refs.json` and place the corresponding images in that 
 
 Use a visually verified empty reference for each relevant sheet and pose, including the lowered parking position. The polygon follows the visible printable surface in reference-image pixels. Optional `z_range` gives the expected Z interval in millimetres. Telemetry and optical alignment can differ while the bed moves. A strong visual match can still locate visible material during that transition.
 
+A journal photo can lack synchronized height data. If the ordinary comparison abstains, matching the rim and the stationary chamber can identify a parked view. A connected patch of filament colour in that view can then provide evidence of occupancy. The observation records the optical pose source.
+
 Set `full_bed` to `true` only for an unobstructed pose whose polygon covers the entire printable footprint, including its corners, inside the frame. Partial and legacy references (the default) can identify a part anywhere they see it. An apparently empty partial view produces `unavailable`. The logged `polygon` and `regions` are in input-image pixels. They show the projected surface and the evidence for the decision.
+
+An `inspection_pose` entry such as `[52.5, 264, 0.5]` binds that reference to measured X, Y and Z in millimetres. The detector uses it only with fresh telemetry, all axes homed and a position within 0.5 mm of the specified pose. Use the actual camera stream to register the printable footprint. An external survey photograph may help locate a flange or fiducial; the saved detector reference is a frame from the printer camera.
+
+For textured plates, a surveyed full view can also list `empty_chroma_samples` from separate, visually verified empty visits to that pose. These original camera frames describe the colour variation of the coating at each pixel. A sample with incompatible geometry or luminance is rejected. The detector still checks luminance changes, local obstructions and connected foreground against the primary reference, and requires two fresh observations.
 
 ## Review
 

@@ -2,11 +2,13 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from printervision.pipeline import Analyzer
+from printervision import occupancy
 
 
 class OccupancyTests(unittest.TestCase):
@@ -78,6 +80,60 @@ class OccupancyTests(unittest.TestCase):
         ImageDraw.Draw(changed).rectangle((196, 184, 209, 195), fill=(200, 200, 200))
         for minute in (1, 2):
             self.assertNotEqual(self.observe(analyzer, minute, changed)["status"], "clear")
+
+    def test_surveyed_view_requires_the_measured_head_position_and_homed_axes(self):
+        analyzer = self.analyzer(full_bed=True, inspection_pose=[0, 0, 12])
+        self.assertEqual(self.observe(analyzer, 0, self.empty, homed_axes="xyz")["status"], "unavailable")
+        self.assertEqual(self.observe(analyzer, 1, self.empty, homed_axes="xyz")["status"], "clear")
+        for minute, args in enumerate(({"homed_axes": ""}, {"homed_axes": "xy"}, {"homed_axes": "xyz",
+                                     "head": {"x": 4, "y": 0, "z": 12}}), 2):
+            self.assertEqual(self.observe(analyzer, minute, self.empty, **args)["status"], "unavailable")
+
+    def test_verified_pei_colour_samples_only_explain_variation_at_the_observed_pixels(self):
+        pixels = np.array(self.empty, dtype=np.int16)
+        yy, xx = np.indices(pixels.shape[:2])
+        patch = (yy > 195) & (yy < 251) & (xx > 240) & (xx < 352)
+        phase = np.where((xx // 16 + yy // 16) % 2, 1, -1) * patch
+        pixels[:, :, 2] += 18 * phase
+        pixels[:, :, 0] -= 6 * phase
+        second_empty = Image.fromarray(pixels.astype("uint8"))
+        second_empty.save(self.root / "other-empty.png")
+        observed = Image.fromarray((pixels + 1).astype("uint8"))
+        pose = {"homed_axes": "xyz"}
+        ordinary = self.analyzer(full_bed=True, inspection_pose=[0, 0, 12])
+        self.observe(ordinary, 0, observed, **pose)
+        self.assertNotEqual(self.observe(ordinary, 1, observed, **pose)["status"], "clear")
+        calibrated = self.analyzer(full_bed=True, inspection_pose=[0, 0, 12],
+                                   empty_chroma_samples=["other-empty.png"])
+        self.observe(calibrated, 0, observed, **pose)
+        self.assertEqual(self.observe(calibrated, 1, observed, **pose)["status"], "clear")
+        # A new low-saturation, approximately isoluminant object in a different
+        # region must still veto clearance even below the pigment candidate threshold.
+        pixels[209:230, 171:195, 2] += 19
+        pixels[209:230, 171:195, 0] -= 7
+        new_change = Image.fromarray(pixels.astype("uint8"))
+        for minute in (2, 3):
+            self.assertNotEqual(self.observe(calibrated, minute, new_change, **pose)["status"], "clear")
+
+    def test_chroma_sample_from_a_different_scene_is_rejected(self):
+        Image.new("RGB", self.empty.size, "white").save(self.root / "wrong-view.png")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.analyzer(full_bed=True, inspection_pose=[0, 0, 12], empty_chroma_samples=["wrong-view.png"])
+
+    def test_journal_still_can_show_pigment_at_a_visually_identified_parked_pose(self):
+        model = self.analyzer(full_bed=True, z_range=[75, 85]).bed
+        parts = self.empty.copy()
+        ImageDraw.Draw(parts).rectangle((220, 184, 333, 224), fill=(185, 90, 34))
+        # A busy plate can have a mediocre interior fit even with a well-matched rim.
+        with patch.object(occupancy, "_align", return_value=(22.0, 0, 0, 0.82)):
+            found = model.predict(parts)
+            self.assertEqual(found["status"], "candidate", found)
+            self.assertIn("pose_source", found["evidence"])
+            self.assertEqual(model.predict(self.empty)["status"], "unavailable")
+            ImageDraw.Draw(parts).rectangle((15, 40, 395, 142), fill=(170, 170, 170))
+            self.assertEqual(model.predict(parts)["status"], "unavailable")
+        with patch.object(occupancy, "_align", return_value=(22.0, 0, 0, 0.4)):
+            self.assertEqual(model.predict(self.empty)["status"], "unavailable")
 
     def test_front_mark_movement_does_not_translate_the_far_edge_past_a_print(self):
         marked = self.empty.copy()

@@ -40,6 +40,8 @@ class Reference:
     depth: int
     z_range: tuple[float, float] | None
     full_bed: bool
+    inspection_pose: tuple[float, float, float] | None
+    empty_chroma: tuple[np.ndarray, ...]
 
 
 def _frame(image: Image.Image) -> Frame:
@@ -103,9 +105,33 @@ def _reference(path: Path, item: dict) -> Reference:
     full_bed = item.get("full_bed", False)
     if type(full_bed) is not bool:
         raise ValueError(f"Invalid full_bed flag: {item['file']}")
+    pose = item.get("inspection_pose")
+    if pose is not None:
+        if (not isinstance(pose, list) or len(pose) != 3 or
+                not all(type(v) in (float, int) and math.isfinite(v) for v in pose)):
+            raise ValueError(f"Invalid inspection_pose: {item['file']}")
+        pose = tuple(pose)
+    sample_names = item.get("empty_chroma_samples", [])
+    if not isinstance(sample_names, list) or not all(isinstance(s, str) and Path(s).name == s for s in sample_names):
+        raise ValueError(f"Invalid empty_chroma_samples: {item['file']}")
+    extra = []
+    for name in sample_names:
+        if not full_bed or pose is None:
+            raise ValueError("Empty chroma samples require a surveyed inspection pose")
+        with Image.open(path / name) as sample_image:
+            if sample_image.size != (width, height):
+                raise ValueError(f"Chroma sample dimensions differ: {name}")
+            sample = _frame(sample_image)
+        change = sample.tone - frame.tone
+        bias = np.median(change[mask])
+        carriage = change[25:81]
+        if (abs(bias) > 12 or np.quantile(abs(change[mask] - bias), 0.97) > 12
+                or np.mean(abs(carriage - np.median(carriage)) > 22) > 0.07):
+            raise ValueError(f"Chroma sample does not match the empty inspection view: {name}")
+        extra.append(sample.chroma)
     return Reference(item["file"], frame, rows, mask, markings, rows[sampled], cols[sampled],
                      rim_y, rim_x, _profiles(frame.tone, rim_y, rim_x), np.asarray(points),
-                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed)
+                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra))
 
 
 def _project(rows: np.ndarray, reference: Reference, back: int, front: int) -> np.ndarray:
@@ -190,16 +216,28 @@ class BedModel:
         if not 0 < self.threshold <= 1:
             raise ValueError("Occupancy threshold must be in (0, 1]")
 
-    def _match(self, frame: Frame, z: float | None):
+    def _match(self, frame: Frame, z: float | None, homed_pose: tuple | None):
         candidates = []
+        photo_matches = []
         for ref in self.references:
+            if ref.inspection_pose is not None and (homed_pose is None or math.dist(ref.inspection_pose, homed_pose) > 0.5):
+                continue
             registration = _align(frame, ref)
             matches_z = ref.z_range is None or (type(z) in (int, float) and ref.z_range[0] <= z <= ref.z_range[1])
             # At transitions telemetry can lead or lag the JPEG. A strong optical match
             # can still locate a visible part, but cannot certify clearance at another pose.
             if matches_z or (registration[0] <= 18 and registration[3] >= 0.65):
                 candidates.append((registration[0] + (0 if matches_z else 4), registration, ref, matches_z))
-        return min(candidates, key=lambda candidate: candidate[0]) if candidates else None
+            elif z is None and registration[0] <= 35 and registration[3] >= 0.75:
+                # Journal stills lack synchronized Z. With objects on the plate its
+                # interior may differ considerably while the rim and parked carriage match.
+                delta = frame.tone[18:79, 8:309:3] - ref.frame.tone[18:79, 8:309:3]
+                bias = np.median(delta)
+                if abs(bias) <= 16 and np.quantile(abs(delta - bias), 0.90) <= 10:
+                    photo_matches.append((registration[0], registration, ref, False))
+        best = min(candidates, key=lambda entry: entry[0], default=None)
+        photo = min(photo_matches, key=lambda entry: entry[0], default=None)
+        return best, photo
 
     def _compare(self, frame: Frame, size: tuple[int, int], reference: Reference, registration: tuple) -> dict:
         cost, back, front, support = registration
@@ -258,6 +296,10 @@ class BedModel:
                                 for x, y in zip(reference.polygon[:, 0], poly_y)],
                     "regions": [[round(x0 * scale_x), round(y0 * scale_y), round(x1 * scale_x), round(y1 * scale_y)]
                                 for _, (x0, y0, x1, y1) in (colored if color_present else blobs)[:4]]}
+        if reference.inspection_pose is not None:
+            evidence["inspection_pose"] = reference.inspection_pose
+        if reference.full_bed:
+            evidence["clearance_area"] = "printable footprint"
         result = {"status": "unavailable", "score": None, "evidence": evidence}
         settled = cost < 8 and support >= 0.8 and carriage_change < 0.05
         area_threshold = self.threshold / 6 if settled else self.threshold
@@ -270,7 +312,18 @@ class BedModel:
                 or np.min(reference.polygon[:, 0]) <= 0 or np.max(reference.polygon[:, 0]) >= SIZE[0] - 1):
             return {**result, "reason": "Only part of the printable bed is verified visible"}
         # A small unclassified change (including on a bed marking) must still veto clearance.
-        mask[yy, xx] = (abs(tone) > 14) | (chroma > 12)
+        unexplained_color = chroma > 12
+        for sample in reference.empty_chroma:
+            # Textured PEI can reproduce different chroma speckles after homing.
+            # Only accept a colour actually observed at this pixel on a verified empty plate.
+            # Large changes, tone differences and the foreground tests above remain independent.
+            other = sample[rr, xx]
+            close_to_reference = np.max(abs(other - reference.frame.chroma[rr, xx]), axis=1) <= 32
+            matches_sample = np.max(abs(frame.chroma[yy, xx] - other - bias), axis=1) <= 12
+            unexplained_color &= ~(close_to_reference & matches_sample)
+        if reference.empty_chroma:
+            evidence["empty_chroma_samples"] = len(reference.empty_chroma)
+        mask[yy, xx] = (abs(tone) > 14) | unexplained_color
         local_change = Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(2))
         if (blobs or cost > 12 or support < 0.65 or carriage_change > 0.07 or abs(np.median(signed)) > 22
                 or np.max(np.asarray(local_change)) > 115 or np.quantile(abs(tone), 0.97) > 22):
@@ -288,15 +341,25 @@ class BedModel:
         printer = printer or {}
         is_fresh = fresh(printer)
         head = printer.get("head") if isinstance(printer.get("head"), dict) else {}
-        match = self._match(frame, head.get("z") if is_fresh else None)
+        pose = coordinates(printer)
+        axes = printer.get("homed_axes")
+        homed_pose = pose if is_fresh and isinstance(axes, str) and all(axis in axes for axis in "xyz") else None
+        match, photo_match = self._match(frame, head.get("z") if is_fresh else None, homed_pose)
+        result = {"status": "unavailable", "score": None, "reason": "No reference for the current bed height"}
+        if match is not None:
+            _, registration, reference, matches_z = match
+            result = self._compare(frame, image.size, reference, registration)
+        if result["status"] == "unavailable" and photo_match is not None:
+            _, registration, photo_reference, _ = photo_match
+            colored = self._compare(frame, image.size, photo_reference, registration)
+            if colored["status"] == "candidate" and colored["evidence"].get("signal") == "pigment":
+                colored["evidence"]["pose_source"] = "rim and chamber appearance"
+                return colored
         if match is None:
-            return {"status": "unavailable", "score": None, "reason": "No reference for the current bed height"}
-        _, registration, reference, matches_z = match
-        result = self._compare(frame, image.size, reference, registration)
+            return result
         evidence = result.get("evidence", {})
         if not evidence.get("empty_surface"):
             return result
-        pose = coordinates(printer)
         idle = printer.get("status_name") == "Idle" and not any(
             printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
         if not matches_z or not is_fresh or not idle or printer.get("light") != 1 or pose is None:
