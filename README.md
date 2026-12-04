@@ -2,7 +2,7 @@
 
 Local computer vision for a 3D printer camera. The first adapter supports the Elegoo Centauri Carbon 2 and CC2 Control. The project captures evidence for review and has no printer control path.
 
-The local 0.1.0 release is used by Troy for voice print admission and Home Assistant phone alerts. Troy requests two fresh, full idle exposures before dispatch and sends a phone notification when the live spaghetti detector flags the current job. The calibrated camera pose and outstanding validation work are recorded in [the follow-up plan](NEXT_STEPS.md).
+A local Troy deployment uses 3DPrinterVision to check the build plate before voice-triggered starts and send Home Assistant phone alerts. Troy requests two fresh, full idle views before dispatch and sends a notification when the live spaghetti detector flags the current job. The follow-up plan records the measured inspection pose and the remaining validation work. [Follow-up plan](NEXT_STEPS.md) · [Russian translation](NEXT_STEPS.ru.md)
 
 ## Detectors
 

@@ -1,15 +1,17 @@
-# Следующие проверки 3DPrinterVision
+# 3DPrinterVision follow-up checks
 
-## Исходная точка на 4 декабря 2026 года
+[Russian translation](NEXT_STEPS.ru.md)
 
-В выпуск 0.1.0 входит проверенный детектор из ревизии `b998ac7`. На записи печати №500 все 49 кадров с видимым пластиком получили «занято». Три кадра подготовки остались неопределёнными. После снятия деталей при Z=80 ближний край пластины скрыт. На печати №499 два последовательных полных кадра пустой пластины в контрольной позиции дали «свободно».
+## Release baseline on December 4, 2026
 
-## Приоритеты следующей итерации
+Version 0.1.0 uses the validated detector from commit `b998ac7`. In the recording of print 500, all 49 frames with visible material reported an occupied bed. The three preparation frames were inconclusive. The near edge of the plate remained outside the frame after the parts were removed at Z=80. After print 499, two consecutive full views of the empty plate in the inspection pose confirmed clearance.
 
-1. **Полный ракурс при изменении света.** Повторить шесть цифровых пар «только тень / та же тень с деталью» в контрольной позиции. Сейчас все 12 пустых кадров с добавленной тенью получают «занято». Во всех 12 кадрах с деталью под тенью детектор тоже выдал «занято». В двух цифровых пробах общая оценка освещения скрывала признаки добавленного пластика. Поэтому следующей версии нужна проверка небольших участков внутри тени. Для каждого варианта отдельно считать ложное «свободно», ложное «занято» и «недостаточно данных».
-2. **Ещё 2–3 обычные печати на штатной камере.** Сохранить исходные кадры до снятия, во время снятия и после него. На физически проверенном пустом столе снять два свежих полных кадра со светом в позиции X=52,5, Y=264, Z=0,5 мм. Проверить и момент появления первой тонкой полоски. Записать время, позу, работу света и вывод программы.
-3. **Блики и тёмные детали на разных листах.** На отложенной серии из 24 цифровых изменений света ложные «занято» сократились с 16 до 8. Сравнить на одинаковых входах исходную версию и правку, включая кадры с деталью рядом с засветкой. Проверять, что рамка остаётся на пластике.
-4. **Спагетти и самопроизвольный отрыв.** Собирать реальные эпизоды с кадрами до и после события, идентификатором печати и подтверждением владельца. Отдельно измерить долю обнаружений, задержку пуша, ложные тревоги и периоды, когда головка закрывает деталь. На штатном снимке №499 подтверждены спагетти. Для оценки отрыва пока не хватает подтверждённой записи самого отрыва во время печати.
-5. **Проверка следующего выпуска.** Повторить архивы ноября и декабря, живой цикл «занято → свободно» и испытания запуска через Троя. При занятом столе, неполном обзоре, устаревших данных и отказе камеры проверить отсутствие команды старта. При подтверждённо свободном столе проверить прохождение штатных проверок задания, листа и пластика.
+## Priorities for the next iteration
 
-Исходные кадры, разметка и протокол сравнения текущей версии сохранены в локальном каталоге [illumination-20261204](runs/illumination-20261204/acceptance.json). Телефон использовался для разовой проверки геометрии. Рабочие наблюдения поступают со штатной камеры CC2.
+1. **Lighting changes in the full inspection view.** Repeat the six digital pairs that show the same shadow on a bare plate and on a plate with a part. All 12 shadowed empty frames and all 12 shadowed occupied frames currently report an occupied bed. In two digital trials, the overall lighting estimate masked evidence of the added material. Check smaller areas inside the shadow and count false-clear, false-occupied, and inconclusive decisions for each case.
+2. **Two or three more routine prints with the built-in camera.** Preserve original frames before, during, and after part removal. With the plate physically verified empty, capture two fresh illuminated views at X=52.5, Y=264, Z=0.5 mm. Check when the first thin extrusion becomes visible. Record the time, pose, light state, and detector result.
+3. **Glare and dark parts on different sheets.** On a held-out set of 24 digital lighting changes, false-occupied decisions fell from 16 to 8. Compare the current and revised versions on identical inputs, including parts next to glare. Check that the reported rectangle stays on the material.
+4. **Spaghetti and spontaneous detachment.** Collect confirmed incidents with before-and-after frames and a print identifier. Measure detection rate, notification delay, false alerts, and periods when the toolhead obscures a part. The built-in camera photo from print 499 contains confirmed spaghetti. Estimating detachment sensitivity still requires a confirmed recording of a part coming loose during a print.
+5. **Next-release verification.** Replay the November and December archives, repeat a live occupied-to-clear cycle, and exercise both Troy start routes. Check that the start stays blocked for a part on the bed, incomplete coverage, stale data, and camera failure. After the camera confirms clearance, verify the existing job, sheet, and material checks.
+
+The original frames, annotations, and comparison report are kept in the local `runs/illumination-20261204/` directory. A phone photograph supported a one-time geometry survey. Live observations use the built-in CC2 camera.
