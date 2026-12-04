@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from .geometry import BedView
-from .telemetry import coordinates, fresh, same_print
+from .telemetry import active_print, coordinates, same_print
 
 
 SIZE = (320, 180)
@@ -30,14 +30,6 @@ def _result(status: str, reason: str, score: float | None = None, **evidence) ->
     if evidence:
         result["evidence"] = evidence
     return result
-
-
-def active_print(printer: dict | None) -> bool:
-    if not fresh(printer) or printer.get("status") != 2:
-        return False
-    state = printer.get("native_state") or printer.get("state")
-    layer = printer.get("current_layer")
-    return state == "printing" and type(layer) is int and layer >= 1 and bool(printer.get("filename"))
 
 
 def pose_distance(head: tuple, old_head: tuple, registered: bool = False) -> float | None:

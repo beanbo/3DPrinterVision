@@ -11,6 +11,14 @@ def fresh(printer: dict | None) -> bool:
     return type(age) in (float, int) and 0 <= age <= 15
 
 
+def active_print(printer: dict | None) -> bool:
+    if not fresh(printer) or printer.get("status") != 2:
+        return False
+    state = printer.get("native_state") or printer.get("state")
+    layer = printer.get("current_layer")
+    return state == "printing" and type(layer) is int and layer >= 1 and bool(printer.get("filename"))
+
+
 def coordinates(printer: dict) -> tuple[float, float, float] | None:
     head = printer.get("head")
     if not isinstance(head, dict):

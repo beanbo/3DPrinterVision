@@ -18,6 +18,8 @@ The displacement check can also follow a coloured piece that slides across its p
 
 The current one-minute interval provides a low-load record. Short failures can happen between samples, and normal motion may make successive frames unsuitable for comparison. Confirmed examples and false alarms should be reviewed by print, since adjacent frames share the same conditions. Spaghetti has been observed in a historical failure clip. The displacement comparison has also been checked on filmed post-print removals. Measuring its sensitivity to spontaneous detachment requires labeled failures during printing.
 
+During an illuminated print, occupancy can localize a narrow coloured extrusion or a matte face next to a reflective edge. It compares the feature to the measured empty sheet, including known decorative patterns. When the carriage shades a dark part, two distinct contour patches visible in both images can confirm its location using one of the preceding two continuous samples of the same job. If the plate outline is hidden, the camera can still identify a sufficiently bright or coloured part against calibrated chamber landmarks.
+
 ## Run locally
 
 Python 3.11 or newer is required. From the project directory:

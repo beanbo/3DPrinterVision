@@ -14,6 +14,7 @@ from PIL import Image
 from .detachment import active_print, detect_detachment, pose_distance
 from .geometry import BedView
 from .occupancy import BedModel, confirm_thin_trace
+from .print_material import continuing_matte_face
 from .spaghetti import detect_spaghetti, review_spaghetti_photo
 from .telemetry import comparable_idle_pose, coordinates, same_print
 
@@ -117,6 +118,21 @@ class Analyzer:
                                             photo=photo, previous_stationary=stationary)
             if stationary and result.get("evidence", {}).get("confirmed_by_previous_pigment"):
                 result["evidence"]["compared_minute"] = previous.minute
+            if (previous and view and result["status"] == "unavailable" and self.print_history
+                    and active_print(printer) and printer.get("light") == 1):
+                head = coordinates(printer)
+                for sample in reversed(self.print_history):
+                    if previous.minute + 1 - sample.minute > 2:
+                        break
+                    old_head = coordinates(sample.printer)
+                    if (not sample.bed_view or sample.printer.get("light") != 1 or head is None or old_head is None
+                            or abs(head[2] - old_head[2]) > 5):
+                        continue
+                    found = continuing_matte_face(image, sample.image, view, sample.bed_view)
+                    if found:
+                        result, view = found
+                        result["evidence"]["compared_minute"] = sample.minute
+                        break
             return self._checked(result), view
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}, None

@@ -10,11 +10,12 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from .clearance import (
-    InspectionSample, aligned_inspection_image, check_native_surface, inspection_sample, native_confirmation,
+    InspectionSample, _sensor_levels, aligned_inspection_image, check_native_surface, inspection_sample, native_confirmation,
 )
 from .geometry import BedView, _clusters
 from .photo import fine_reference, review_material
-from .telemetry import coordinates, fresh, idle
+from .print_material import explained_regions, visible_print_material
+from .telemetry import active_print, coordinates, fresh, idle
 
 
 SIZE = (320, 180)
@@ -50,6 +51,7 @@ class Reference:
     fine_ink: np.ndarray
     fine_ridge: np.ndarray
     inspection_samples: tuple[InspectionSample, ...]
+    native_levels: np.ndarray
 
 
 def _frame(image: Image.Image) -> Frame:
@@ -98,6 +100,7 @@ def _reference(path: Path, item: dict) -> Reference:
         points = [(round(x * SIZE[0] / width), round(y * SIZE[1] / height)) for x, y in item["polygon"]]
         frame = _frame(image)
         ink, ridge = fine_reference(image)
+        native_levels = _sensor_levels(image.convert("RGB").resize((640, 360), Image.Resampling.BILINEAR))
         inspection_samples = [inspection_sample(image)] if full_bed else []
     mask = Image.new("L", SIZE)
     ImageDraw.Draw(mask).polygon(points, fill=255)
@@ -143,7 +146,7 @@ def _reference(path: Path, item: dict) -> Reference:
     return Reference(item["file"], frame, rows, mask, markings, rows[sampled], cols[sampled],
                      rim_y, rim_x, _profiles(frame.tone, rim_y, rim_x), np.asarray(points),
                      int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra),
-                     ink, ridge, tuple(inspection_samples))
+                     ink, ridge, tuple(inspection_samples), native_levels)
 
 
 def _project(rows: np.ndarray, reference: Reference, back: int, front: int) -> np.ndarray:
@@ -401,20 +404,58 @@ class BedModel:
         parked = (printer and fresh(printer) and idle(printer) and printer.get("light") == 1
                   and not (view and view.evidence.get("empty_surface")))
         if still or parked:
-            return self._review_stationary(frame, image, result, view,
-                                           "single completion photo" if still else "illuminated idle camera",
-                                           None if still else previous_stationary)
+            return self._review_chamber(frame, image, result, view,
+                                        "single completion photo" if still else "illuminated idle camera",
+                                        None if still else previous_stationary, self._surface_match(frame))
+        if active_print(printer) and printer.get("light") == 1:
+            return self._review_print_surface(frame, image, result, view)
         return result, view
 
-    def _review_stationary(self, frame, image, result, view, basis, previous_stationary):
-        supplemental = None
+    def _surface_match(self, frame):
+        best = None
+        for sample in self.photo_surfaces:
+            trial = _align(frame, sample)
+            if trial[3] >= 0.70 and (best is None or trial[0] < best[0][0]):
+                best = trial, sample
+        return best
+
+    def _review_print_surface(self, frame, image, result, view):
+        reference = next((r for r in self.references if view and r.name == view.evidence["reference"]), None)
+        fit = result.get("evidence", {}).get("fit")
+        limit = min(11.0, fit if fit is not None else 11.0)
+        supplemental = self._surface_match(frame)
+        if supplemental and supplemental[0][0] < limit:
+            trial, sample = supplemental
+            observed, measured_view = self._compare(frame, image.size, sample, trial)
+            if measured_view and (result["status"] != "candidate" or observed["status"] == "candidate"
+                                  or explained_regions(image, frame, measured_view, sample, result["evidence"]["regions"])):
+                reference, view, result = sample, measured_view, observed
+        regions = result.get("evidence", {}).get("regions", [])
+        edge = 0.045 * min(image.size)
+        peripheral = regions and all(min(x, y, image.width-right, image.height-bottom) < edge
+                                     for x, y, right, bottom in regions)
+        if view and reference and (result["status"] == "unavailable" or peripheral):
+            measured = visible_print_material(image, view, reference, frame)
+            if measured is not None:
+                return measured
+        elif view is None and result["status"] == "unavailable":
+            # At some heights the model covers the plate landmarks. Independent
+            # cabinet landmarks can still put a bright or coloured part in the frame.
+            observed, _ = self._review_chamber(frame, image, result, None, "illuminated active camera", None, supplemental)
+            if observed["status"] == "candidate":
+                sx, sy = SIZE[0] / image.width, SIZE[1] / image.height
+                for x, y, right, bottom in observed["evidence"]["regions"]:
+                    area = np.s_[round(y*sy):round(bottom*sy), round(x*sx):round(right*sx)]
+                    patch = frame.tone[area]
+                    visible = (abs(frame.chroma[area]).max(axis=2) > 30) | (patch >= 132)
+                    if visible.sum() >= max(40, 0.16 * patch.size):
+                        return observed, None
+        return result, view
+
+    def _review_chamber(self, frame, image, result, view, basis, previous_stationary, supplemental):
         initial_fit = result.get("evidence", {}).get("fit")
         limit = min(16, initial_fit if initial_fit is not None else 16) + 2
-        for ref in self.photo_surfaces:
-            fit = _align(frame, ref)
-            if fit[0] <= limit and fit[3] >= 0.7 and (supplemental is None or fit[0] < supplemental[0][0]):
-                supplemental = fit, ref
-        if supplemental is not None:
+        if supplemental is not None and supplemental[0][0] <= limit:
             fit, ref = supplemental
             observed, surface_view = self._compare(frame, image.size, ref, fit)
             if surface_view is not None:
