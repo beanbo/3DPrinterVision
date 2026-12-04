@@ -4,10 +4,16 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 
-from printervision.photo import _outside_occlusion, _pale_strand
+from printervision.geometry import BedView
+from printervision.occupancy import _frame
+from printervision.photo import (
+    ChamberMatch, _fine_trace, _match_chamber, _material_region, _outside_occlusion, _pale_strand,
+    _same_local_pigment, _separate_obstruction,
+)
 from printervision.pipeline import Analyzer
+from printervision.telemetry import comparable_idle_pose
 
 
 class StationaryPhotoTests(unittest.TestCase):
@@ -121,3 +127,110 @@ class StationaryPhotoTests(unittest.TestCase):
         self.assertTrue(left <= 112 < right and top <= 104 < bottom)
         random_noise = np.random.default_rng(42).random(mask.shape) < 0.003
         self.assertIsNone(_pale_strand(random_noise, random_noise.astype(np.int16) * 28))
+
+    def test_fixed_cabinet_recognizes_two_coupons_with_a_different_upper_view(self):
+        analyzer = Analyzer(self.folder, 100)
+        cabinet = self.parked.copy()
+        ImageDraw.Draw(cabinet).rectangle((0, 0, 639, 150), fill=(34, 33, 33))
+        reference = next(r for r in analyzer.bed.references if r.name == "parked.png")
+        self.assertIsNone(_match_chamber(_frame(cabinet), reference))
+        self.assertIsNotNone(_match_chamber(_frame(cabinet), reference, cabinet=True))
+        self.assertEqual(self.observe(analyzer, cabinet)["occupancy"]["status"], "unavailable")
+        self.assertEqual(self.observe(analyzer, ImageOps.mirror(cabinet))["occupancy"]["status"], "unavailable")
+        printed = cabinet.copy()
+        draw = ImageDraw.Draw(printed)
+        draw.rectangle((181, 290, 231, 309), fill=(205, 200, 170))
+        draw.rectangle((260, 315, 309, 337), fill=(198, 196, 166))
+        found = self.observe(analyzer, printed)["occupancy"]
+        self.assertEqual(found["status"], "candidate", found)
+        for x, y in ((204, 300), (282, 325)):
+            self.assertTrue(any(x0 <= x < x1 and y0 <= y < y1 for x0,y0,x1,y1 in found["evidence"]["regions"]))
+
+    def test_separate_material_at_an_obstruction_edge(self):
+        model = Analyzer(self.folder, 100)
+        hand = [(0, 0), (114, 0), (183, 106), (273, 174), (335, 210), (416, 250),
+                (452, 283), (453, 300), (429, 315), (380, 325), (255, 335), (0, 318)]
+        for has_part in (False, True):
+            image = self.parked.copy()
+            draw = ImageDraw.Draw(image)
+            if has_part:
+                draw.rounded_rectangle((421, 290, 493, 348), 6, fill=(122, 152, 174))
+            draw.polygon(hand, fill=(172, 130, 113))
+            found = self.observe(model, image)["occupancy"]
+            if has_part:
+                self.assertEqual(found["status"], "candidate", found)
+                boxes = found["evidence"]["regions"]
+                self.assertTrue(any(x0 <= 475 < x1 and y0 <= 321 < y1 and x1 - x0 <= 108
+                                    for x0, y0, x1, y1 in boxes), boxes)
+            else:
+                self.assertEqual(found["status"], "unavailable", found)
+
+    def test_cabinet_only_foreground_cannot_relabel_an_explained_sheet_marking(self):
+        frame = _frame(self.parked)
+        visible = np.ones(frame.tone.shape, bool)
+        signal = np.zeros_like(visible)
+        signal[135:145, 130:175] = True
+        corroborating = np.zeros_like(signal)
+        corroborating[135:137, 130:133] = True
+        self.assertIsNone(_material_region(frame, visible, signal, 35, None, corroborating=corroborating))
+        corroborating[139:145, 148:169] = True
+        self.assertIsNotNone(_material_region(frame, visible, signal, 35, None, corroborating=corroborating))
+
+    def test_idle_reference_requires_fresh_matching_job_pose_and_light(self):
+        previous = {**self.idle, "filename": "one.gcode", "uuid": "instance-a"}
+        self.assertTrue(comparable_idle_pose(previous, previous.copy()))
+        for change in ({"head": None}, {"head": {"x": 51, "y": 264, "z": 80}}, {"filename": "other.gcode"},
+                       {"uuid": "instance-b"}, {"last_message_age": 30}, {"light": 0},
+                       {"native_state": "paused"}, {"status_name": "Printing"}):
+            with self.subTest(change=change):
+                self.assertFalse(comparable_idle_pose({**previous, **change}, previous))
+        self.assertFalse(comparable_idle_pose(previous, None))
+
+    def test_temporal_strand_requires_corresponding_current_colour_and_position(self):
+        pigment = np.zeros((180, 320), bool)
+        pigment[129:143, 125:153] = True
+        chroma = np.zeros((180, 320, 2), np.float32)
+        chroma[pigment] = (-25, 54)
+        previous = BedView((640, 360), {}, pigment, pigment, chroma, ~pigment)
+        selected = np.zeros((360, 640), bool)
+        selected[270:272, 255:297] = True
+        color = np.zeros((360, 640, 2), np.float32)
+        color[selected] = (-13, 30)
+        bounds = (255, 270, 297, 272)
+        self.assertTrue(_same_local_pigment(previous, color, selected, bounds, 0))
+        self.assertFalse(_same_local_pigment(previous, -color, selected, bounds, 0))
+        self.assertFalse(_same_local_pigment(previous, np.zeros_like(color), selected, bounds, 0))
+        shifted = np.roll(selected, 120, axis=1)
+        self.assertFalse(_same_local_pigment(previous, np.roll(color, 120, axis=1), shifted, (375, 270, 417, 272), 0))
+
+    def test_fragment_recovery_measures_a_new_ridge_after_the_light_changes(self):
+        model = Analyzer(self.folder, 100).bed
+        reference = next(r for r in model.references if r.name == "parked.png")
+        previous = self.parked.copy()
+        ImageDraw.Draw(previous).rectangle((258, 271, 337, 307), fill=(51, 86, 172))
+        decision, view = model.inspect(previous, {**self.idle, "filename": "blue.gcode"})
+        self.assertEqual(decision["status"], "candidate", decision)
+        self.assertEqual(view.evidence["signal"], "pigment")
+        match = ChamberMatch(reference, 1, 25, np.zeros(2), 8, 24)
+        bare = Image.fromarray((np.asarray(self.parked, dtype=np.int16) + 25).clip(0, 255).astype(np.uint8))
+        strand = bare.copy()
+        ImageDraw.Draw(strand).line((269, 293, 327, 285), fill=(94, 139, 221), width=3)
+        self.assertIsNone(_fine_trace(strand, [match], None, reference.mask))
+        visible = _fine_trace(strand, [match], None, reference.mask, previous_material=view)
+        self.assertIsNotNone(visible)
+        _, (left, top, right, bottom) = visible
+        self.assertTrue(left <= 295 < right and top <= 289 < bottom)
+        self.assertIsNone(_fine_trace(bare, [match], None, reference.mask, previous_material=view))
+
+    def test_an_obstruction_fringe_and_an_adjacent_different_surface_stay_separate(self):
+        image = Image.new("RGB", (640, 360), (55, 55, 55))
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, 212, 359), fill=(135, 95, 78))
+        draw.rectangle((213, 230, 245, 270), fill=(86, 130, 176))
+        frame = _frame(image)
+        outside = np.zeros(frame.tone.shape, bool)
+        outside[:, :102] = True
+        visible = ~outside
+        separated = _separate_obstruction(frame, visible, outside, visible)
+        self.assertFalse(separated[117, 104])
+        self.assertTrue(separated[125, 110])

@@ -21,6 +21,11 @@ def coordinates(printer: dict) -> tuple[float, float, float] | None:
     return None
 
 
+def idle(printer: dict) -> bool:
+    return printer.get("status_name") == "Idle" and not any(
+        printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
+
+
 def same_print(current: dict, previous: dict) -> bool:
     if not current.get("filename") or current["filename"] != previous.get("filename"):
         return False
@@ -29,3 +34,12 @@ def same_print(current: dict, previous: dict) -> bool:
             return False
     layer, old_layer = current.get("current_layer"), previous.get("current_layer")
     return not (type(layer) is int and type(old_layer) is int and layer < old_layer)
+
+
+def comparable_idle_pose(current: dict | None, previous: dict | None) -> bool:
+    if not fresh(current) or not fresh(previous) or not idle(current) or not idle(previous):
+        return False
+    if current.get("light") != 1 or previous.get("light") != 1 or not same_print(current, previous):
+        return False
+    pose, old_pose = coordinates(current), coordinates(previous)
+    return pose is not None and old_pose is not None and math.dist(pose, old_pose) <= 0.5

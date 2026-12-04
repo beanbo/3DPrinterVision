@@ -15,7 +15,7 @@ from .detachment import active_print, detect_detachment, pose_distance
 from .geometry import BedView
 from .occupancy import BedModel, confirm_thin_trace
 from .spaghetti import detect_spaghetti, review_spaghetti_photo
-from .telemetry import coordinates, same_print
+from .telemetry import comparable_idle_pose, coordinates, same_print
 
 
 DETECTORS = ("occupancy", "detachment", "spaghetti")
@@ -107,11 +107,16 @@ class Analyzer:
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}
 
-    def _occupancy(self, image, printer, previous: BedView | None, *, photo: bool = False) -> tuple[dict, BedView | None]:
+    def _occupancy(self, image, printer, previous: PreviousFrame | None, *, photo: bool = False) -> tuple[dict, BedView | None]:
         if self.bed is None:
             return unavailable("No empty-bed calibration"), None
         try:
-            result, view = self.bed.inspect(image, printer, previous.evidence if previous else None, photo=photo)
+            earlier = previous.bed_view if previous else None
+            stationary = earlier if earlier and comparable_idle_pose(printer, previous.printer) else None
+            result, view = self.bed.inspect(image, printer, earlier.evidence if earlier else None,
+                                            photo=photo, previous_stationary=stationary)
+            if stationary and result.get("evidence", {}).get("confirmed_by_previous_pigment"):
+                result["evidence"]["compared_minute"] = previous.minute
             return self._checked(result), view
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}, None
@@ -164,7 +169,7 @@ class Analyzer:
             results = {"occupancy": occupancy, "spaghetti": self._run(review_spaghetti_photo, image, occupancy, view),
                        "detachment": unavailable("A completion photo has no comparable earlier pose")}
         else:
-            occupancy, view = self._occupancy(image, printer, prior.bed_view if contiguous else None)
+            occupancy, view = self._occupancy(image, printer, prior if contiguous else None)
             if (self.print_history and view and prior.bed_view
                     and printer.get("light") == prev_printer.get("light")):
                 head, previous_head = coordinates(printer), coordinates(prev_printer)

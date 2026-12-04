@@ -14,16 +14,11 @@ from .clearance import (
 )
 from .geometry import BedView, _clusters
 from .photo import fine_reference, review_material
-from .telemetry import coordinates, fresh
+from .telemetry import coordinates, fresh, idle
 
 
 SIZE = (320, 180)
 PROFILE = np.arange(-4, 5)
-
-
-def _idle(printer: dict) -> bool:
-    return printer.get("status_name") == "Idle" and not any(
-        printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
 
 
 @dataclass(frozen=True)
@@ -391,7 +386,8 @@ class BedModel:
         return self.inspect(image, printer, previous_empty, photo=printer is None)[0]
 
     def inspect(self, image: Image.Image, printer: dict | None = None,
-                previous_empty: dict | None = None, *, photo: bool = False) -> tuple[dict, BedView | None]:
+                previous_empty: dict | None = None, *, photo: bool = False,
+                previous_stationary: BedView | None = None) -> tuple[dict, BedView | None]:
         if abs(image.width / image.height - 16 / 9) > 0.05:
             return {"status": "unavailable", "score": None, "reason": "Unexpected camera aspect ratio"}, None
         frame = _frame(image)
@@ -402,14 +398,15 @@ class BedModel:
         if view and "native_inspection" in view.evidence:
             return result, view
         still = photo and printer is None
-        parked = (printer and fresh(printer) and _idle(printer) and printer.get("light") == 1
+        parked = (printer and fresh(printer) and idle(printer) and printer.get("light") == 1
                   and not (view and view.evidence.get("empty_surface")))
         if still or parked:
             return self._review_stationary(frame, image, result, view,
-                                           "single completion photo" if still else "illuminated idle camera")
+                                           "single completion photo" if still else "illuminated idle camera",
+                                           None if still else previous_stationary)
         return result, view
 
-    def _review_stationary(self, frame, image, result, view, basis):
+    def _review_stationary(self, frame, image, result, view, basis, previous_stationary):
         supplemental = None
         initial_fit = result.get("evidence", {}).get("fit")
         limit = min(16, initial_fit if initial_fit is not None else 16) + 2
@@ -422,7 +419,8 @@ class BedModel:
             observed, surface_view = self._compare(frame, image.size, ref, fit)
             if surface_view is not None:
                 result, view = observed, surface_view
-        reviewed = review_material(frame, image, self.references + self.photo_surfaces, result, view, basis)
+        reviewed = review_material(frame, image, self.references + self.photo_surfaces, result, view, basis,
+                                   previous_stationary)
         evidence = reviewed.get("evidence", {})
         if view and evidence.get("reference") == view.evidence["reference"] and evidence.get("polygon"):
             return reviewed, view
@@ -491,7 +489,7 @@ class BedModel:
         if match is None:
             return result, view
         evidence = result.get("evidence", {})
-        inspection_ready = matches_z and is_fresh and _idle(printer) and printer.get("light") == 1 and pose is not None
+        inspection_ready = matches_z and is_fresh and idle(printer) and printer.get("light") == 1 and pose is not None
         if inspection_ready and view and reference.full_bed:
             result = self._verify_full_view(image, view, reference, result, pose,
                                             printer.get("uuid") or printer.get("filename"), previous_empty)
