@@ -11,7 +11,8 @@ import time
 
 from PIL import Image
 
-from .detachment import active_print, detect_detachment, pose_distance
+from .deposit import retained_deposits
+from .detachment import INSUFFICIENT_FOREGROUND, INSUFFICIENT_OVERLAP, active_print, detect_detachment, pose_distance
 from .geometry import BedView
 from .occupancy import BedModel, confirm_thin_trace
 from .print_material import continuing_matte_face
@@ -137,14 +138,36 @@ class Analyzer:
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}, None
 
+    def _compare_detachment(self, image, printer, view, earlier):
+        pair = (view, earlier.bed_view) if self.bed else None
+        result = detect_detachment(image, earlier.image, printer, earlier.printer, pair)
+        if result.get("reason") not in (INSUFFICIENT_OVERLAP, INSUFFICIENT_FOREGROUND) or not pair or not all(pair):
+            return result
+        # A first strand can fall outside the usual conservative polygon. The
+        # opposite exposure must independently measure material on the same sheet.
+        previous_survey = earlier.bed_view.evidence.get("signal") == "registered deposit"
+        if not previous_survey:
+            return result
+        reference = earlier.bed_view.evidence["reference"]
+        if view.evidence.get("signal") != "registered deposit" or view.evidence.get("reference") != reference:
+            view = self.bed.deposit_comparison_view(image, reference)
+            if view is None:
+                return result
+            result = detect_detachment(image, earlier.image, printer, earlier.printer, (view, earlier.bed_view))
+        if result.get("reason") == INSUFFICIENT_FOREGROUND:
+            retained = retained_deposits(earlier.image, image, earlier.bed_view, view)
+            if retained is not None:
+                result = retained
+        result.setdefault("evidence", {})["comparison_reference"] = reference
+        return result
+
     def _detachment(self, image, printer, view, candidates):
         if not candidates:
             return self._run(detect_detachment, image, None, printer, None)
         attempts = []
         first = None
         for earlier in candidates:
-            pair = (view, earlier.bed_view) if self.bed else None
-            result = self._run(detect_detachment, image, earlier.image, printer, earlier.printer, pair)
+            result = self._run(self._compare_detachment, image, printer, view, earlier)
             result.setdefault("evidence", {})["compared_minute"] = earlier.minute
             attempts.append(earlier.minute)
             if first is None:

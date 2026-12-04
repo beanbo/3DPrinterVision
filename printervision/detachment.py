@@ -14,6 +14,8 @@ from .telemetry import active_print, coordinates, same_print
 
 SIZE = (320, 180)
 MIN_REGION_PIXELS = 45
+INSUFFICIENT_OVERLAP = "The registered bed views have insufficient overlap"
+INSUFFICIENT_FOREGROUND = "Too little of the earlier foreground is comparable"
 
 
 @dataclass(frozen=True)
@@ -402,7 +404,7 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
         current_bed, old_bed = current_view.surface_mask(SIZE), old_view.surface_mask(SIZE)
         bed = current_bed & old_bed
         if np.count_nonzero(bed) < max(400, 0.75 * np.count_nonzero(old_bed | current_bed)):
-            return _result("unavailable", "The registered bed views have insufficient overlap")
+            return _result("unavailable", INSUFFICIENT_OVERLAP)
     old, new = _frame(previous), _frame(image)
     if min(np.quantile(old[:, :, 0][bed], 0.85), np.quantile(new[:, :, 0][bed], 0.85)) < 25:
         return _result("unavailable", "The bed is too dark for a temporal comparison")
@@ -440,7 +442,7 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
         visible_material = np.count_nonzero(old_material & bed)
         total_material = np.count_nonzero(old_material)
         if visible_material < MIN_REGION_PIXELS or visible_material < 0.8 * total_material:
-            return _result("unavailable", "Too little of the earlier foreground is comparable")
+            return _result("unavailable", INSUFFICIENT_FOREGROUND)
         material = old_material, current_view.material_mask(SIZE)
         old_exposed = np.roll(old_view.exposed, (dy, dx), axis=(0, 1))
         shared_background = bed & old_exposed & current_view.exposed

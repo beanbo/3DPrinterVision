@@ -345,6 +345,31 @@ def explains_foreground(alignment, reference, rectified, measured, prior, region
     return True
 
 
+def fit_patch(sample, ys, xs, target):
+    """Fit local translation and exposure using only the supplied bare surround."""
+    def trial(dx, dy):
+        previous = _interpolate(sample, ys+dy, xs+dx)
+        mean = previous[:, 0].mean()
+        level = previous[:, 0] - mean
+        gains = ((level @ (target-previous))/max(1, level@level)).clip((-0.50, -0.35, -0.35), (0.75, 0.35, 0.35))
+        bias = np.median(target-previous-level[:, None]*gains, axis=0)
+        errors = abs(target-previous-level[:, None]*gains-bias)
+        cost = np.median(errors[:, 0]) + 0.35*np.quantile(errors[:, 0], 0.85) + 0.32*np.median(errors[:, 1:].max(axis=1))
+        return cost, dx, dy, mean, gains, bias
+
+    best = min((trial(dx, dy) for dy in (-2, -1, 0, 1, 2) for dx in (-2, -1, 0, 1, 2)), key=lambda t: t[0])
+    for step in (0.5, 0.25):
+        _, x0, y0, *_ = best
+        best = min((trial(x0+dx, y0+dy) for dx in (-step, 0, step) for dy in (-step, 0, step)), key=lambda t: t[0])
+    return best
+
+
+def patch_prediction(sample, fit, y, x):
+    _, dx, dy, mean, gains, bias = fit
+    old = _interpolate(sample, y+dy, x+dx)
+    return old + (old[:, 0, None]-mean)*gains + bias
+
+
 def explains_trace(image, alignment, reference, boxes):
     """Verify every reported trace against native empty-sheet detail using an independent surround."""
     data = _sensor_levels(image).astype(np.float32)
@@ -369,28 +394,13 @@ def explains_trace(image, alignment, reference, boxes):
             return False
         ys, xs, target = yy[train], xx[train], data[yy[train], xx[train]]
 
-        def trial(dx, dy):
-            previous = _interpolate(sample, ys+dy, xs+dx)
-            mean = previous[:, 0].mean()
-            level = previous[:, 0] - mean
-            gains = ((level @ (target-previous))/max(1, level@level)).clip((-0.50, -0.35, -0.35), (0.75, 0.35, 0.35))
-            bias = np.median(target-previous-level[:, None]*gains, axis=0)
-            errors = abs(target-previous-level[:, None]*gains-bias)
-            cost = np.median(errors[:, 0]) + 0.35*np.quantile(errors[:, 0], 0.85) + 0.32*np.median(errors[:, 1:].max(axis=1))
-            return cost, dx, dy, mean, gains, bias
-
-        best = min((trial(dx, dy) for dy in (-2, -1, 0, 1, 2) for dx in (-2, -1, 0, 1, 2)), key=lambda t: t[0])
-        for step in (0.5, 0.25):
-            _, x0, y0, *_ = best
-            best = min((trial(x0+dx, y0+dy) for dx in (-step, 0, step) for dy in (-step, 0, step)), key=lambda t: t[0])
-        _, dx, dy, mean, gains, bias = best
-        if np.any(abs(bias) > (35, 30, 30)):
+        fit = fit_patch(sample, ys, xs, target)
+        if np.any(abs(fit[-1]) > (35, 30, 30)):
             return False
         validation = None
         for selection in (surround & held, core):
             y, x = yy[selection], xx[selection]
-            old = _interpolate(sample, y+dy, x+dx)
-            prediction = old + (old[:, 0, None]-mean)*gains + bias
+            prediction = patch_prediction(sample, fit, y, x)
             current = data[y, x]
             a, b = current[:, 0]-current[:, 0].mean(), prediction[:, 0]-prediction[:, 0].mean()
             corr = (a @ b)/max(1, np.linalg.norm(a)*np.linalg.norm(b))

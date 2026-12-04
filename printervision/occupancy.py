@@ -12,11 +12,12 @@ from PIL import Image, ImageDraw, ImageFilter
 from .clearance import (
     InspectionSample, _sensor_levels, aligned_inspection_image, check_native_surface, inspection_sample, native_confirmation,
 )
+from .deposit import BareSheet, measured_deposits
 from .geometry import BedView, _clusters
 from .matte_surface import reference_grain
 from .photo import _interior, fine_reference, review_broad_surface, review_material
 from .plate_alignment import align_plate, explains_foreground, explains_trace, pale_regions, parked_material
-from .print_material import _half, _native_image, _texture_detail, explained_regions, plausible_coating_grain, visible_print_material
+from .print_material import _half, _native_image, _reference_rows, _texture_detail, explained_regions, plausible_coating_grain, visible_print_material
 from .telemetry import active_print, coordinates, fresh, idle
 
 
@@ -246,6 +247,8 @@ class BedModel:
         self.references = [_reference(self.calibration_dir, item) for item in items]
         if not self.references:
             raise ValueError("No verified empty plate references")
+        self.bare_sheets = [(ref, sheet) for ref in self.references
+                            if ref.inspection_pose is not None and (sheet := BareSheet.from_reference(ref)) is not None]
         surfaces = self.calibration_dir / "photo-surfaces.json"
         self.photo_surfaces = []
         if surfaces.exists():
@@ -414,7 +417,8 @@ class BedModel:
             initial_view = view
             result, view = self._review_chamber(frame, image, result, view, basis,
                                                 None if still else previous_stationary, supplemental)
-            return self._refine_partial(frame, image, result, view, initial_view, supplemental, basis)
+            result, view = self._refine_partial(frame, image, result, view, initial_view, supplemental, basis)
+            return self._check_deposits(frame, image, result, view, basis)
         if active_print(printer) and printer.get("light") == 1:
             return self._review_print_surface(frame, image, result, view)
         return result, view
@@ -431,7 +435,46 @@ class BedModel:
         supplemental = self._surface_match(frame)
         initial_view = view
         result, view = self._print_surface_evidence(frame, image, result, view, supplemental)
-        return self._refine_partial(frame, image, result, view, initial_view, supplemental, "illuminated active camera")
+        basis = "illuminated active camera"
+        result, view = self._refine_partial(frame, image, result, view, initial_view, supplemental, basis)
+        return self._check_deposits(frame, image, result, view, basis)
+
+    def deposit_comparison_view(self, image, reference_name):
+        _, measured = self._check_deposits(_frame(image), image, {"status": "unavailable"}, None,
+                                            "registered temporal comparison", reference_name)
+        return measured
+
+    def _check_deposits(self, frame, image, result, view, basis, reference_name=None):
+        if result["status"] != "unavailable" or image.width < 640 or image.height < 360:
+            return result, view
+        for reference, bare in self.bare_sheets:
+            if reference_name is not None and reference.name != reference_name:
+                continue
+            fit = _align(frame, reference)
+            if fit[0] > 25 or fit[3] < 0.5:
+                continue
+            rgb = _native_image(image)
+            detail = _texture_detail(_half(_sensor_levels(rgb)[:, :, 0]))
+            alignment = align_plate(reference, fit, detail)
+            if alignment is None:
+                continue
+            rectified = alignment.rectify(rgb)
+            regions, material, pigment = measured_deposits(rectified, reference, bare, alignment)
+            if not regions:
+                continue
+            _, measured = self._compare(_frame(rectified), rectified.size, reference, (fit[0], 0, 0, fit[3]))
+            if measured is None:
+                continue
+            measured = replace(measured, foreground=material, pigment=pigment, exposed=measured.exposed & ~material)
+            boxes = [alignment.camera_box(box, image.size) for box in regions]
+            camera = alignment.camera_view(measured, frame, image.size, {"basis": basis, "signal": "registered deposit",
+                "regions": boxes, "empty_visits": len(reference.inspection_samples), "material_pixels": int(material.sum())})
+            camera.evidence.pop("inspection_pose", None)
+            camera.evidence.pop("clearance_area", None)
+            return {"status": "candidate", "score": round(int(camera.foreground.sum())/camera.evidence["surface_pixels"], 5),
+                    "reason": "A localized deposit differs from the measured bare sheet at the same camera coordinates",
+                    "evidence": camera.evidence}, camera
+        return result, view
 
     def _print_surface_evidence(self, frame, image, result, view, supplemental):
         reference = next((r for r in self.references if view and r.name == view.evidence["reference"]), None)
@@ -482,6 +525,7 @@ class BedModel:
                 result["status"] not in ("candidate", "unavailable")):
             return result, view
         boxes = evidence.get("regions", [])
+        check_marking = False
         if result["status"] == "candidate" and not (trace or matte):
             # Independently measured material and substantial interior regions
             # already establish occupancy. Revisit small or peripheral coarse alarms.
@@ -489,14 +533,27 @@ class BedModel:
                 return result, view
             disputed_sheet = (initial_view is not None and initial_view.evidence["reference"] != view.evidence["reference"]
                               and not initial_view.evidence.get("signal"))
-            if not disputed_sheet:
-                inner = _interior(view.surface_mask(SIZE), 8)
-                for box in boxes:
-                    x, y, right, bottom = [round(v * SIZE[i % 2]/image.size[i % 2]) for i, v in enumerate(box)]
-                    area = np.s_[max(0, y):min(180, bottom), max(0, x):min(320, right)]
-                    support = view.foreground[area]
-                    if support.sum() >= 48 and np.count_nonzero(inner[area] & support) >= 0.50*support.sum():
-                        return result, view
+            if supplemental and supplemental[1].name != evidence.get("reference") and supplemental[0][0]+4 < evidence["fit"]:
+                disputed_sheet = True
+            current = next((r for r in self.references+self.photo_surfaces if r.name == evidence.get("reference")), None)
+            # A legend can reflect coloured light. Check those pixels in other
+            # measured views even when the legend is well inside the plate.
+            marking = current.markings[_reference_rows(view, current, 180)] if current is not None else None
+            inner = _interior(view.surface_mask(SIZE), 8)
+            substantial = False
+            triggered, marked = 0, 0
+            for box in boxes:
+                x, y, right, bottom = [round(v*SIZE[i % 2]/image.size[i % 2]) for i, v in enumerate(box)]
+                area = np.s_[max(0, y):min(180, bottom), max(0, x):min(320, right)]
+                support = view.foreground[area]
+                count = np.count_nonzero(support)
+                substantial |= count >= 48 and np.count_nonzero(inner[area] & support) >= 0.50*count
+                triggered += count
+                if marking is not None:
+                    marked += np.count_nonzero(support & marking[area])
+            check_marking = triggered > 0 and marked >= 0.6*triggered
+            if substantial and not (disputed_sheet or check_marking):
+                return result, view
         options = [supplemental] if supplemental and supplemental[0][0] <= 20 else []
         for existing in (view, initial_view):
             if existing is None:
@@ -509,6 +566,13 @@ class BedModel:
             scale = SIZE[1]/image.height
             options.append(((data["fit"], round(data["rear_shift_px"]*scale),
                              round(data["shift_px"]*scale), data["rim_support"]), current))
+        if check_marking:
+            for other in self.references:
+                if other.inspection_pose is not None or any(other is r for _, r in options):
+                    continue
+                fit = _align(frame, other)
+                if fit[0] <= 24 and fit[3] >= 0.55:
+                    options.append((fit, other))
         if not options:
             return result, view
         rgb = _native_image(image)

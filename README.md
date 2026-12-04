@@ -24,6 +24,8 @@ On a partial view, the camera can refine the position of a measured sheet using 
 
 A part cut off by the frame can still be located when two visible sides contrast with nearby bare plate and the same patch differs from the aligned empty exposure. A shadow that preserves the sheet grain is discounted in this check. For a broad matte part that hides most of the sheet, the detector follows both boundaries through several rows and compares the loss of grain with empty calibration images. These observations can report visible material on a partial view.
 
+Small deposits can also be measured beside a plate legend. With two native empty exposures of the surveyed sheet, the detector aligns visible grain, checks bare patches on three sides and measures the colour and brightness change at the same sensor pixels. This can locate the first priming line while the carriage is moving. Successive verified deposits can be compared at the same sheet coordinates. A heavily shadowed patch with clipped blacks remains inconclusive.
+
 ## Run locally
 
 Python 3.11 or newer is required. From the project directory:
