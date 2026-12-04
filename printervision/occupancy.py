@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from .clearance import (
+    InspectionSample, aligned_inspection_image, check_native_surface, inspection_sample, native_confirmation,
+)
 from .geometry import BedView, _clusters
 from .photo import fine_reference, review_material
 from .telemetry import coordinates, fresh
@@ -51,6 +54,7 @@ class Reference:
     empty_chroma: tuple[np.ndarray, ...]
     fine_ink: np.ndarray
     fine_ridge: np.ndarray
+    inspection_samples: tuple[InspectionSample, ...]
 
 
 def _frame(image: Image.Image) -> Frame:
@@ -91,11 +95,15 @@ def _rim_samples(tone: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.nda
 
 
 def _reference(path: Path, item: dict) -> Reference:
+    full_bed = item.get("full_bed", False)
+    if type(full_bed) is not bool:
+        raise ValueError(f"Invalid full_bed flag: {item['file']}")
     with Image.open(path / item["file"]) as image:
         width, height = image.size
         points = [(round(x * SIZE[0] / width), round(y * SIZE[1] / height)) for x, y in item["polygon"]]
         frame = _frame(image)
         ink, ridge = fine_reference(image)
+        inspection_samples = [inspection_sample(image)] if full_bed else []
     mask = Image.new("L", SIZE)
     ImageDraw.Draw(mask).polygon(points, fill=255)
     rows, cols = np.nonzero(np.asarray(mask))
@@ -112,9 +120,6 @@ def _reference(path: Path, item: dict) -> Reference:
                 not all(type(v) in (float, int) and math.isfinite(v) for v in limits) or limits[0] > limits[1]):
             raise ValueError(f"Invalid z_range: {item['file']}")
         limits = tuple(limits)
-    full_bed = item.get("full_bed", False)
-    if type(full_bed) is not bool:
-        raise ValueError(f"Invalid full_bed flag: {item['file']}")
     pose = item.get("inspection_pose")
     if pose is not None:
         if (not isinstance(pose, list) or len(pose) != 3 or
@@ -132,6 +137,7 @@ def _reference(path: Path, item: dict) -> Reference:
             if sample_image.size != (width, height):
                 raise ValueError(f"Chroma sample dimensions differ: {name}")
             sample = _frame(sample_image)
+            inspection_samples.append(inspection_sample(sample_image))
         change = sample.tone - frame.tone
         bias = np.median(change[mask])
         carriage = change[25:81]
@@ -141,7 +147,8 @@ def _reference(path: Path, item: dict) -> Reference:
         extra.append(sample.chroma)
     return Reference(item["file"], frame, rows, mask, markings, rows[sampled], cols[sampled],
                      rim_y, rim_x, _profiles(frame.tone, rim_y, rim_x), np.asarray(points),
-                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra), ink, ridge)
+                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra),
+                     ink, ridge, tuple(inspection_samples))
 
 
 def _project(rows: np.ndarray, reference: Reference, back: int, front: int) -> np.ndarray:
@@ -391,7 +398,9 @@ class BedModel:
         low, high = np.quantile(frame.tone[78:174, 12:307], (0.10, 0.95))
         if high < 28 or (high < 70 and high - low < 12):
             return {"status": "unavailable", "score": None, "reason": "Insufficient light or visible bed contrast"}, None
-        result, view = self._inspect_frame(frame, image.size, printer or {}, previous_empty)
+        result, view = self._inspect_frame(frame, image, printer or {}, previous_empty)
+        if view and "native_inspection" in view.evidence:
+            return result, view
         still = photo and printer is None
         parked = (printer and fresh(printer) and _idle(printer) and printer.get("light") == 1
                   and not (view and view.evidence.get("empty_surface")))
@@ -419,8 +428,49 @@ class BedModel:
             return reviewed, view
         return reviewed, None
 
-    def _inspect_frame(self, frame: Frame, size: tuple[int, int], printer: dict,
+    def _verify_full_view(self, image, view, reference, result, pose, job, previous):
+        evidence = view.evidence
+        same_pose = (previous and previous.get("reference") == reference.name and previous.get("job") == job
+                     and previous.get("pose") and math.dist(previous["pose"], pose) <= 0.5)
+        earlier = previous.get("native_inspection", {}) if same_pose else {}
+        native = check_native_surface(image, view, reference, earlier)
+        evidence.update(pose=pose, job=job)
+        evidence["native_inspection"] = native
+        if native["status"] == "matched":
+            correction = max(abs(v) for v in (*native["alignment_px"], *native["projection_px"]))
+            if evidence.get("empty_surface") or correction < 0.2:
+                return result
+            if result["status"] == "candidate" and not native.get("coarse_regions_match"):
+                return result
+            # The raw pixels matched the reference, including any earlier
+            # foreground boxes. Repeat the ordinary whole-plate criteria after
+            # correcting the observed registration error.
+            aligned = _frame(aligned_inspection_image(image, reference, native))
+            rechecked, _ = self._compare(aligned, image.size, reference, _align(aligned, reference))
+            if not rechecked.get("evidence", {}).get("empty_surface"):
+                return result
+            native.update(coarse_rechecked=True, initial_surface_score=evidence["surface_score"])
+            evidence.update(empty_surface=True, surface_score=rechecked["evidence"]["surface_score"], regions=[])
+            evidence.pop("signal", None)
+            return {**result, "status": "unavailable", "score": None, "reason": "Waiting for a second comparable full-bed view"}
+        # A native veto can never become the first half of a later empty pair.
+        evidence.pop("empty_surface", None)
+        if result["status"] == "candidate" and not native.get("coarse_regions_match"):
+            return result
+        if "region" in native:
+            evidence["regions"] = [native["region"]]
+            if native["status"] == "unavailable" and same_pose and native_confirmation(native, earlier):
+                native.update(status="candidate", confirmed_in_previous=True,
+                              reason="The localized native residual persists in two comparable inspections")
+        score = None
+        if native["status"] == "candidate":
+            evidence["signal"] = "native inspection residual"
+            score = round(native["changed_pixels"] / native["compared_pixels"], 5)
+        return {**result, "status": native["status"], "score": score, "reason": native["reason"]}
+
+    def _inspect_frame(self, frame: Frame, image: Image.Image, printer: dict,
                        previous_empty: dict | None) -> tuple[dict, BedView | None]:
+        size = image.size
         is_fresh = fresh(printer)
         head = printer.get("head") if isinstance(printer.get("head"), dict) else {}
         pose = coordinates(printer)
@@ -441,9 +491,13 @@ class BedModel:
         if match is None:
             return result, view
         evidence = result.get("evidence", {})
+        inspection_ready = matches_z and is_fresh and _idle(printer) and printer.get("light") == 1 and pose is not None
+        if inspection_ready and view and reference.full_bed:
+            result = self._verify_full_view(image, view, reference, result, pose,
+                                            printer.get("uuid") or printer.get("filename"), previous_empty)
         if not evidence.get("empty_surface"):
             return result, view
-        if not matches_z or not is_fresh or not _idle(printer) or printer.get("light") != 1 or pose is None:
+        if not inspection_ready:
             return {**result, "reason": "A fresh illuminated idle pose is required to confirm an empty bed"}, view
         evidence.update(empty_view=True, pose=pose, job=printer.get("uuid") or printer.get("filename"))
         if (previous_empty and previous_empty.get("empty_view") and previous_empty["reference"] == reference.name

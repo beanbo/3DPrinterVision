@@ -64,6 +64,8 @@ An `inspection_pose` entry such as `[52.5, 264, 0.5]` binds that reference to me
 
 For textured plates, a surveyed full view can also list `empty_chroma_samples` from separate, visually verified empty visits to that pose. These original camera frames describe the colour variation of the coating at each pixel. A sample with incompatible geometry or luminance is rejected. The detector still checks luminance changes, local obstructions and connected foreground against the primary reference, and requires two fresh observations.
 
+Before a full view can count as empty, the detector also compares the camera detail at its calibrated resolution, up to 640 × 360 pixels. It aligns the plate texture to the verified empty visits with subpixel precision and checks for thin strands, small chips and nearby fragmented changes. A localized change resets the empty pair. The `native_inspection` evidence records the comparison and the affected region when visible.
+
 ## Review
 
 To review a completion photo, use the original camera image and the matching bed calibration.

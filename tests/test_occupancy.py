@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw
 
 from printervision.pipeline import Analyzer
 from printervision import occupancy
+from printervision.clearance import _above_nearby_rate, _exposed_levels, _persistent_samples, _weak_samples, inspection_sample
 
 
 class OccupancyTests(unittest.TestCase):
@@ -81,6 +82,125 @@ class OccupancyTests(unittest.TestCase):
         ImageDraw.Draw(changed).rectangle((196, 184, 209, 195), fill=(200, 200, 200))
         for minute in (1, 2):
             self.assertNotEqual(self.observe(analyzer, minute, changed)["status"], "clear")
+
+    def test_native_filament_blocks_clearance_and_removal_starts_a_new_pair(self):
+        analyzer = self.analyzer(full_bed=True, inspection_pose=[0, 0, 12])
+        strand = self.empty.copy()
+        color = strand.getpixel((233, 200))
+        ImageDraw.Draw(strand).line((220, 200, 264, 200), fill=tuple(value + 40 for value in color), width=1)
+        sequence = ((self.empty, "unavailable"), (self.empty, "clear"),
+                    (strand, "candidate"), (strand, "candidate"),
+                    (self.empty, "unavailable"), (self.empty, "clear"))
+        for minute, (image, expected) in enumerate(sequence):
+            decision = self.observe(analyzer, minute, image, homed_axes="xyz")
+            self.assertEqual(decision["status"], expected, (minute, decision))
+            if expected == "candidate":
+                native = decision["evidence"]["native_inspection"]
+                left, top, right, bottom = native["region"]
+                self.assertTrue(left <= 239 < right and top <= 200 < bottom)
+                self.assertNotIn("empty_view", decision["evidence"])
+                self.assertGreaterEqual(native["strong_pixels"], 8)
+
+    def test_reduced_camera_detail_invalidates_the_previous_full_view(self):
+        analyzer = self.analyzer(full_bed=True)
+        reduced = self.empty.resize((320, 180), Image.Resampling.BOX)
+        self.observe(analyzer, 0, self.empty)
+        for minute in (1, 2):
+            decision = self.observe(analyzer, minute, reduced)
+            self.assertEqual(decision["status"], "unavailable")
+            self.assertIn("less detail", decision["reason"])
+            self.assertNotIn("empty_view", decision["evidence"])
+        self.assertEqual(self.observe(analyzer, 3, self.empty)["status"], "unavailable")
+        self.assertEqual(self.observe(analyzer, 4, self.empty)["status"], "clear")
+
+    def test_fragmented_residue_after_clear_is_localized_and_removal_resets_the_pair(self):
+        analyzer = self.analyzer(full_bed=True)
+        residue = self.empty.copy()
+        ink = tuple(v + 56 for v in residue.getpixel((235, 223)))
+        for x, y in ((221, 213), (228, 216), (236, 219), (242, 221)):
+            ImageDraw.Draw(residue).rectangle((x, y, x + 1, y + 1), fill=ink)
+        statuses = [self.observe(analyzer, minute, image)["status"] for minute, image in
+                    enumerate((self.empty, self.empty, residue, residue, self.empty, self.empty))]
+        self.assertEqual(statuses, ["unavailable", "clear", "candidate", "candidate", "unavailable", "clear"])
+
+    def test_a_weak_native_change_requires_the_same_pose_and_job_to_confirm(self):
+        changed = self.empty.copy()
+        ink = tuple(v + 36 for v in changed.getpixel((235, 223)))
+        ImageDraw.Draw(changed).rectangle((221, 213, 222, 214), fill=ink)
+        for minute, fields, expected in ((1, {}, "candidate"), (2, {}, "unavailable"),
+                                         (1, {"filename": "other.gcode"}, "unavailable"),
+                                         (1, {"head": {"x": 5, "y": 0, "z": 12}}, "unavailable")):
+            with self.subTest(minute=minute, fields=fields):
+                analyzer = self.analyzer(full_bed=True)
+                self.assertEqual(self.observe(analyzer, 0, changed)["status"], "unavailable")
+                decision = self.observe(analyzer, minute, changed, **fields)
+                self.assertEqual(decision["status"], expected, decision)
+                if expected == "candidate":
+                    self.assertTrue(decision["evidence"]["native_inspection"]["confirmed_in_previous"])
+                self.assertNotIn("empty_view", decision["evidence"])
+
+    def test_subpixel_plate_registration_preserves_the_strand_and_the_clean_pair(self):
+        surface = Image.new("1", self.empty.size)
+        ImageDraw.Draw(surface).polygon(self.polygon, fill=1)
+        pixels = np.array(self.empty, dtype=np.int16)
+        grain = np.random.default_rng(413).normal(0, 16, pixels.shape[:2]).astype(np.int16)
+        pixels += (grain * np.asarray(surface))[:, :, None]
+        bare = Image.fromarray(pixels.clip(0, 255).astype(np.uint8))
+        bare.save(self.root / "ref.png")
+        residue = bare.copy()
+        ImageDraw.Draw(residue).line((235, 205, 272, 210), fill=(160, 160, 160), width=2)
+        analyzer = self.analyzer(full_bed=True)
+        for minute, (image, expected) in enumerate(((bare, "unavailable"), (bare, "clear"),
+                                                   (residue, "candidate"), (residue, "candidate"),
+                                                   (bare, "unavailable"), (bare, "clear"))):
+            shifted = image.transform(image.size, Image.Transform.AFFINE, (1, 0, -.55, 0, 1, .43),
+                                      Image.Resampling.BILINEAR)
+            decision = self.observe(analyzer, minute, shifted)
+            self.assertEqual(decision["status"], expected, decision)
+            dx, dy = decision["evidence"]["native_inspection"]["alignment_px"]
+            self.assertAlmostEqual(dx, -.55, delta=.15)
+            self.assertAlmostEqual(dy, .43, delta=.15)
+
+    def test_scattered_weak_specks_require_repeated_pixels_and_residual_direction(self):
+        readings = np.zeros((80, 120, 3), dtype=np.float32)
+        region = np.ones(readings.shape[:2], dtype=bool)
+        for x, y in ((27, 35), (34, 39), (41, 43), (46, 45)):
+            readings[y:y + 2, x:x + 2, 0] = -1.26
+        earlier = {"weak_samples": _weak_samples(readings, region)}
+        actual = readings.copy()
+        actual[35, 27, 0] = 0
+        repeated = _persistent_samples(_weak_samples(actual, region), earlier, region.shape[1])
+        self.assertIsNotNone(repeated)
+        self.assertEqual(repeated[1], [0, -1])
+        for changed in (-actual, np.roll(actual, 3, axis=1)):
+            self.assertIsNone(_persistent_samples(_weak_samples(changed, region), earlier, region.shape[1]))
+
+    def test_scattered_grain_throughout_the_same_band_is_not_a_localized_arrival(self):
+        area = np.ones((100, 160), bool)
+        central = np.zeros_like(area)
+        central[44:48, 65:69] = True
+        self.assertTrue(_above_nearby_rate(central, area, 68, 46))
+        uniform = np.zeros_like(area)
+        uniform[::5, ::5] = True
+        self.assertFalse(_above_nearby_rate(uniform, area, 68, 46))
+
+    def test_native_exposure_clips_rgb_channels_and_keeps_real_material_on_a_white_legend(self):
+        original = np.array([[[250, 253, 252], [252, 223, 247], [82, 85, 82]]], np.float32)
+        expected = Image.fromarray(np.rint(original * 1.08).clip(0, 255).astype(np.uint8))
+        np.testing.assert_array_equal(_exposed_levels(original, 1.08, np.zeros(3)), inspection_sample(expected).levels)
+
+        reference = self.empty.copy()
+        ImageDraw.Draw(reference).rectangle((170, 214, 296, 235), fill=(248, 249, 253))
+        reference.save(self.root / "ref.png")
+        bright = Image.fromarray((np.asarray(reference, np.float32) * 1.045).clip(0, 255).astype(np.uint8))
+        analyzer = self.analyzer(full_bed=True)
+        self.assertNotEqual(self.observe(analyzer, 0, bright)["status"], "candidate")
+        self.assertNotEqual(self.observe(analyzer, 1, bright)["status"], "candidate")
+        with_chip = bright.copy()
+        ImageDraw.Draw(with_chip).rectangle((233, 219, 240, 223), fill=(151, 145, 147))
+        result = self.observe(analyzer, 2, with_chip)
+        self.assertEqual(result["status"], "candidate", result)
+        self.assertTrue(any(x0 <= 236 < x1 and y0 <= 221 < y1 for x0,y0,x1,y1 in result["evidence"]["regions"]))
 
     def test_only_nearby_matching_plate_grains_explain_weak_pigment(self):
         chroma = np.zeros((180, 320, 2), dtype=np.float32)
