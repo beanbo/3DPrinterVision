@@ -2,7 +2,39 @@
 
 Local computer vision for a 3D printer camera. The first adapter supports the Elegoo Centauri Carbon 2 and CC2 Control. The project captures evidence for review and has no printer control path.
 
-A local Troy deployment uses 3DPrinterVision to check the build plate before voice-triggered starts and send Home Assistant phone alerts. Troy requests two fresh, full idle views before dispatch and sends a notification when the live spaghetti detector flags the current job. The follow-up plan records the measured inspection pose and the remaining validation work. [Follow-up plan](NEXT_STEPS.md) · [Russian translation](NEXT_STEPS.ru.md)
+## Quick Start
+
+1. Install from source with Python 3.11 or later.
+
+   ```sh
+   git clone https://github.com/beanbo/3DPrinterVision.git
+   cd 3DPrinterVision
+   python -m pip install .
+   ```
+
+2. With the chamber light on and the plate physically verified empty, capture a reference frame. Replace `CC2_IP` with the LAN address of the printer running CC2 Control.
+
+   ```sh
+   python -m printervision collect runs/empty-reference --host CC2_IP --hours 0.02
+   ```
+
+   Use one of the JPEGs from `runs/empty-reference/frames/` to create your profile. [Empty-bed references](#empty-bed-references)
+
+3. Run a three-minute check with the calibrated camera.
+
+   ```sh
+   python -m printervision collect runs/first-check --host CC2_IP --hours 0.05 --calibration local/calibration
+   ```
+
+   Read `detectors.occupancy.status` in `runs/first-check/results.jsonl`. A `candidate` flags visible material. A `clear` decision requires two consecutive full views in the surveyed illuminated idle pose. An `unavailable` decision means the detector needs more evidence.
+
+## Real CC2 camera frames
+
+| Occupied (`candidate`) | Clear (`clear`) |
+| --- | --- |
+| ![Finished parts and loose filament on the CC2 build plate](docs/images/cc2-occupied.jpg) | ![Empty CC2 build plate in the full inspection pose](docs/images/cc2-clear.jpg) |
+
+These are original frames from the built-in camera before and after the parts were removed from the same print. The bed was moved to the surveyed inspection pose after removal. The image on the right is the second full illuminated view that confirmed clearance.
 
 ## Detectors
 
@@ -33,13 +65,6 @@ A partial view can distinguish changes in illumination by matching the grain or 
 The optional `appearance-views.json` in the calibration directory contains a list of camera profiles. Each entry names a primary `file`, a `polygon` in its native 640 × 360 coordinates and one or more distinct bare photographs in `empty_visits` at the same bed position. The program checks registration before using the samples. An optional `material_polygon` identifies the observed coating on which small deposits can also be measured, including exposed margins beside the registration area. These partial profiles carry no clearance authority.
 
 ## Run locally
-
-Python 3.11 or newer is required. From the project directory:
-
-```powershell
-python -m pip install -e .
-python -m unittest discover -s tests
-```
 
 Capture one JPEG per minute for 24 hours, then exit. Supply the printer's LAN address as `--host`. The adapter takes the first JPEG from the camera on port 8080, closes the connection, and reads cached status on port 8081. Run one collector per printer.
 
@@ -107,3 +132,19 @@ python -m printervision evaluate runs/shadow local/labels.jsonl
 ```
 
 Evaluation separates correct decisions, false positives, false negatives, and abstentions. Review flagged frames alongside ordinary samples and keep whole prints aside for future validation. Captures, labels, and calibration images stay in the ignored `runs/` and `local/` directories.
+
+## Troy integration
+
+A local Troy deployment uses 3DPrinterVision to check the build plate before voice-triggered starts and send Home Assistant phone alerts. Troy requests two fresh, full idle views before dispatch and sends a notification when the live spaghetti detector flags the current job. The follow-up plan records the measured inspection pose and the remaining validation work. [Follow-up plan](NEXT_STEPS.md) · [Russian translation](NEXT_STEPS.ru.md)
+
+## Development
+
+Run the test suite from a source checkout.
+
+```sh
+python -m unittest discover -s tests
+```
+
+## License
+
+3DPrinterVision is available under the MIT License. [License text](LICENSE)
