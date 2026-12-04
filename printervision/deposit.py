@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image, ImageFilter
 
 from .clearance import _interpolate, _sensor_levels
-from .geometry import _clusters
+from .geometry import _clusters, polygon_mask
 from .matte_surface import half_resolution
 from .photo import _interior
 from .plate_alignment import fit_patch, patch_prediction
@@ -33,16 +33,29 @@ class BareSheet:
     low: np.ndarray
     high: np.ndarray
     texture: tuple
+    polygon: list
 
     @classmethod
-    def from_reference(cls, reference):
+    def from_reference(cls, reference, material_polygon=None):
         samples = reference.inspection_samples
         if len(samples) < 2 or any(s.levels.shape != (360, 640, 3) for s in samples):
             return None
         values = [_channels(s.levels) for s in samples]
-        surface = _interior(reference.mask.repeat(2, 0).repeat(2, 1), 3)
+        if material_polygon is None:
+            polygon = (2*reference.polygon).tolist()
+            measured = reference.mask.repeat(2, 0).repeat(2, 1)
+        else:
+            vertices = np.asarray(material_polygon, dtype=float)
+            if (vertices.ndim != 2 or vertices.shape[1] != 2 or len(vertices) < 3 or not np.isfinite(vertices).all()
+                    or np.any(vertices < 0) or np.any(vertices > (640, 360))):
+                raise ValueError("Invalid visible material polygon")
+            polygon = vertices.tolist()
+            measured = polygon_mask(polygon, (640, 360), (640, 360))
+        surface = _interior(measured, 3)
+        if surface.sum() < 150 or not surface[::6, ::6].any():
+            raise ValueError("The material polygon has insufficient visible surface")
         return cls(surface, -_maximum(-np.minimum.reduce(values)), _maximum(np.maximum.reduce(values)),
-                   tuple(_texture_detail(s.levels[:, :, 0].astype(np.float32)) for s in samples))
+                   tuple(_texture_detail(s.levels[:, :, 0].astype(np.float32)) for s in samples), polygon)
 
 
 def _proposals(current, reference, sheet):
@@ -148,11 +161,22 @@ def _confirmed(current, texture, reference, sheet, alignment, box, ys, xs, axis,
         # Verify the same local alignment on unseen patches on three sides.
         empty = _interpolate(empty_detail[:, :, None], hy+fit[2], hx+fit[1])[:, 0]
         measured = texture[hy, hx]
-        supported = sum(side.sum() >= 12 and min(empty[side].std(), measured[side].std()) >= 2
-                        and _correlation(empty[side], measured[side]) >= 0.55 for side in sides)
-        if supported < 3:
+        textured = [side.sum() >= 12 and min(empty[side].std(), measured[side].std()) >= 2
+                    and _correlation(empty[side], measured[side]) >= 0.55 for side in sides]
+        supported = sum(textured)
+        if supported < 2:
             return False
         previous = patch_prediction(sample.levels, fit, hy, hx)
+        if supported == 2:
+            # A genuinely smooth flank has no grain to register. Two textured
+            # sides locate the patch. A third, smooth side must reproduce the
+            # exposed sheet in both luminance and colour on its held-out pixels.
+            error = abs(current[hy, hx]-previous)
+            smooth = any(not matched and side.sum() >= 18 and empty[side].std() < 2.5 and measured[side].std() < 4
+                         and np.all(np.quantile(error[side], 0.85, axis=0) <= (8, 6, 6))
+                         for side, matched in zip(sides, textured))
+            if not smooth:
+                return False
         core = patch_prediction(sample.levels, fit, ys, xs)
         light_error = abs(current[hy, hx, 0]-previous[:, 0])
         bound = np.quantile(light_error, 0.93)

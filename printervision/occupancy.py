@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,7 @@ from .clearance import (
 )
 from .deposit import BareSheet, measured_deposits
 from .geometry import BedView, _clusters
+from .illumination import explained_lighting, remove_lighting_regions
 from .matte_surface import reference_grain
 from .photo import _interior, fine_reference, review_broad_surface, review_material
 from .plate_alignment import align_plate, explains_foreground, explains_trace, pale_regions, parked_material
@@ -249,6 +251,19 @@ class BedModel:
             raise ValueError("No verified empty plate references")
         self.bare_sheets = [(ref, sheet) for ref in self.references
                             if ref.inspection_pose is not None and (sheet := BareSheet.from_reference(ref)) is not None]
+        self.lighting_surfaces = []
+        appearance = self.calibration_dir / "appearance-views.json"
+        if appearance.is_file():
+            groups = json.loads(appearance.read_text(encoding="utf-8-sig"))
+            if not isinstance(groups, list) or not all(isinstance(item, dict) for item in groups):
+                raise ValueError("Invalid appearance view list")
+            for item in groups:
+                ref, observed = self._appearance_reference(item)
+                if "material_polygon" in item:
+                    bare = BareSheet.from_reference(ref, item["material_polygon"])
+                    self.bare_sheets.append((ref, replace(bare, surface=bare.surface & observed)))
+                else:
+                    self.lighting_surfaces.append((ref, ref.mask.repeat(2, 0).repeat(2, 1) & observed))
         surfaces = self.calibration_dir / "photo-surfaces.json"
         self.photo_surfaces = []
         if surfaces.exists():
@@ -262,6 +277,41 @@ class BedModel:
             self.threshold = float(json.loads(settings.read_text(encoding="utf-8-sig")).get("threshold", self.threshold))
         if not 0 < self.threshold <= 1:
             raise ValueError("Occupancy threshold must be in (0, 1]")
+
+    def _appearance_reference(self, item):
+        names = item.get("empty_visits")
+        if not isinstance(names, list) or not names:
+            raise ValueError("An appearance reference needs a second bare visit")
+        names = [item["file"], *names]
+        if any(not isinstance(n, str) or Path(n).name != n or not n for n in names) or len(set(names)) != len(names):
+            raise ValueError("Invalid appearance visit filenames")
+        # These views only establish local material and illumination. Their
+        # polygon is deliberately separate from the surveyed clearance area.
+        reference = _reference(self.calibration_dir, {"file": names[0], "polygon": item["polygon"]})
+        samples = []
+        seen = set()
+        observed = np.ones((360, 640), dtype=bool)
+        for name in names:
+            with Image.open(self.calibration_dir/name) as image:
+                if image.size != (640, 360):
+                    raise ValueError("Appearance visits need native 640 x 360 exposures")
+                rgb = image.convert("RGB")
+            sample = inspection_sample(rgb)
+            fingerprint = hashlib.sha256(sample.rgb.tobytes()).digest()
+            if fingerprint in seen:
+                raise ValueError("An appearance visit repeats the same image")
+            seen.add(fingerprint)
+            if samples:
+                geometry = align_plate(reference, _align(_frame(rgb), reference), _texture_detail(_half(sample.levels[:, :, 0])))
+                if geometry is None:
+                    raise ValueError(f"Appearance visit cannot be registered to the measured sheet: {name}")
+                vertices = geometry.camera_points(reference.polygon[:, 0], reference.polygon[:, 1])
+                if np.max(abs(vertices-reference.polygon)) > 2:
+                    raise ValueError(f"Appearance visits must show the same plate position: {name}")
+                sample = inspection_sample(geometry.rectify(rgb))
+                observed &= np.asarray(geometry.rectify(Image.new("L", rgb.size, 255))) == 255
+            samples.append(sample)
+        return replace(reference, inspection_samples=tuple(samples)), observed
 
     def _match(self, frame: Frame, z: float | None, homed_pose: tuple | None):
         candidates = []
@@ -445,27 +495,65 @@ class BedModel:
         return measured
 
     def _check_deposits(self, frame, image, result, view, basis, reference_name=None):
-        if result["status"] != "unavailable" or image.width < 640 or image.height < 360:
+        if image.width < 640 or image.height < 360:
             return result, view
-        for reference, bare in self.bare_sheets:
+        evidence = result.get("evidence", {})
+        boxes = evidence.get("regions", [])
+        check_light = (result["status"] == "candidate" and evidence.get("signal") in
+                       ("brightness", "pigment", "localized material", "local print material") and bool(boxes))
+        if result["status"] != "unavailable" and not check_light:
+            return result, view
+        sources = [(r, bare.surface, bare) for r, bare in self.bare_sheets]
+        if check_light:
+            sources.extend((r, surface, None) for r, surface in self.lighting_surfaces)
+        candidates = []
+        for reference, surface, bare in sources:
             if reference_name is not None and reference.name != reference_name:
                 continue
             fit = _align(frame, reference)
-            if fit[0] > 25 or fit[3] < 0.5:
-                continue
-            rgb = _native_image(image)
-            detail = _texture_detail(_half(_sensor_levels(rgb)[:, :, 0]))
+            if fit[0] <= 25 and (fit[3] >= 0.5 or fit[0] <= 17):
+                candidates.append((reference, surface, bare, fit))
+        if not candidates:
+            return result, view
+        rgb = _native_image(image)
+        detail = _texture_detail(_half(_sensor_levels(rgb)[:, :, 0]))
+        registered = []
+        for reference, surface, bare, fit in candidates:
             alignment = align_plate(reference, fit, detail)
-            if alignment is None:
+            if alignment is not None:
+                # The moving carriage can hide the rim. In that case require a
+                # stronger independent measurement from the sheet itself.
+                if fit[3] < 0.5 and (len(alignment.anchors) < 10 or alignment.checks < 3 or alignment.error > 0.7):
+                    continue
+                registered.append((reference, surface, bare, fit, alignment, alignment.rectify(rgb)))
+        if check_light:
+            samples = [(r, surface, a, _sensor_levels(rectified).astype(np.float32))
+                       for r, surface, _, _, a, rectified in registered]
+            remaining, explained = [], []
+            foreground = view.foreground if view and evidence.get("signal") in ("brightness", "pigment") else None
+            for box in boxes:
+                native = [round(v*(360/image.height if i%2 else 640/image.width)) for i, v in enumerate(box)]
+                measured = explained_lighting(native, samples, foreground)
+                if measured:
+                    explained.append({"region": box, **measured})
+                else:
+                    remaining.append(box)
+            if not explained:
+                return result, view
+            result, view = remove_lighting_regions(result, view, image.size, remaining, explained)
+            if remaining:
+                return result, view
+        for reference, _, bare, fit, alignment, rectified in registered:
+            if bare is None:
                 continue
-            rectified = alignment.rectify(rgb)
             regions, material, pigment = measured_deposits(rectified, reference, bare, alignment)
             if not regions:
                 continue
             _, measured = self._compare(_frame(rectified), rectified.size, reference, (fit[0], 0, 0, fit[3]))
             if measured is None:
                 continue
-            measured = replace(measured, foreground=material, pigment=pigment, exposed=measured.exposed & ~material)
+            measured = replace(measured, evidence={**measured.evidence, "polygon": bare.polygon},
+                               foreground=material, pigment=pigment, exposed=measured.exposed & ~material)
             boxes = [alignment.camera_box(box, image.size) for box in regions]
             camera = alignment.camera_view(measured, frame, image.size, {"basis": basis, "signal": "registered deposit",
                 "regions": boxes, "empty_visits": len(reference.inspection_samples), "material_pixels": int(material.sum())})

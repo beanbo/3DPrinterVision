@@ -26,6 +26,10 @@ A part cut off by the frame can still be located when two visible sides contrast
 
 Small deposits can also be measured beside a plate legend. With two native empty exposures of the surveyed sheet, the detector aligns visible grain, checks bare patches on three sides and measures the colour and brightness change at the same sensor pixels. This can locate the first priming line while the carriage is moving. Successive verified deposits can be compared at the same sheet coordinates. A heavily shadowed patch with clipped blacks remains inconclusive.
 
+A partial view can distinguish changes in illumination by matching the grain or printed pattern on separate bare visits. The detector predicts sensor pixels from their neighbours under a brightness or colour change and checks them against the same physical location on the sheet. It keeps other visible material when a shadow explains just one of several regions.
+
+The optional `appearance-views.json` in the calibration directory contains a list of camera profiles. Each entry names a primary `file`, a `polygon` in its native 640 × 360 coordinates and one or more distinct bare photographs in `empty_visits` at the same bed position. The program checks registration before using the samples. An optional `material_polygon` identifies the observed coating on which small deposits can also be measured, including exposed margins beside the registration area. These partial profiles carry no clearance authority.
+
 ## Run locally
 
 Python 3.11 or newer is required. From the project directory:
