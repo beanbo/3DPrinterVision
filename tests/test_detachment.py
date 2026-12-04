@@ -44,6 +44,11 @@ class DetachmentTests(unittest.TestCase):
         self.assertIn("from_box", result["evidence"])
         self.assertNotIn("to_box", result["evidence"])
 
+    def test_a_missing_registered_pose_cannot_use_the_nominal_search_area(self):
+        result = detect_detachment(view(), view([self.part]), printer(13), printer(), (None, None))
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("registered bed view", result["reason"])
+
     def test_steady_and_growing_parts_stay_clear(self):
         old = view([self.part])
         for actual in (old, view([((140, 229, 244, 287), 145)]), view([self.part], exposure=12)):

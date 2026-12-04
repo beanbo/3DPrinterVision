@@ -3,9 +3,10 @@ import random
 import unittest
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
-from printervision.spaghetti import detect_spaghetti, review_spaghetti_photo
+from printervision.geometry import BedView
+from printervision.spaghetti import _supported_region, detect_spaghetti, review_spaghetti_photo, search_windows
 
 
 PRINTING = {"connected": True, "last_message_age": 1, "status": 2, "state": "printing",
@@ -44,6 +45,38 @@ class SpaghettiTests(unittest.TestCase):
         self.assertEqual(result["status"], "candidate")
         self.assertGreater(result["score"], 0.5)
         self.assertEqual(result["evidence"]["previous_score"], result["score"])
+
+    def test_registered_tangle_above_the_nominal_search_area_needs_a_matching_lit_view(self):
+        image = ImageChops.offset(_tangle(), 0, -70)
+        pixels = np.asarray(image.resize((320, 180), Image.Resampling.BOX)) > 75
+        polygon = [(171, 90), (445, 90), (445, 224), (171, 224)]
+        view = BedView(image.size, {"polygon": polygon}, pixels, pixels,
+                       np.zeros((*pixels.shape, 2)), ~pixels)
+        state = {**PRINTING, "head": {"z": 90}, "light": 1}
+        result = detect_spaghetti(image, image, state, state, (view, view))
+        self.assertEqual(result["status"], "candidate", result)
+        self.assertIn("previous_region", result["evidence"])
+        for views, previous in (((None, view), state), ((view, None), state),
+                                ((view, view), {**state, "light": 0})):
+            with self.subTest(previous=previous, current_registered=views[0] is not None):
+                self.assertEqual(detect_spaghetti(image, image, state, previous, views)["status"], "unavailable")
+        blank = np.zeros_like(pixels)
+        bare = BedView(image.size, {"polygon": polygon}, blank, blank, view.chroma, ~blank)
+        self.assertEqual(detect_spaghetti(image, image, state, state, (bare, bare))["status"], "unavailable")
+
+    def test_previous_local_support_can_be_weaker_than_the_global_peak(self):
+        windows = {(x, 108): (score, {"region": [x, 108, x + 36, 144]})
+                   for x, score in ((90, 1.0), (99, 0.9), (234, 0.72), (243, 0.68))}
+        score, evidence = _supported_region(windows, 9, (243, 108))
+        self.assertEqual(score, 0.72)
+        self.assertEqual(evidence["region"][0], 234)
+
+    def test_registered_windows_reach_the_last_row_and_column(self):
+        roi = np.ones((70, 88), dtype=bool)
+        covered = np.zeros_like(roi)
+        for _, _, area, _ in search_windows(roi, registered=True):
+            covered[area] = True
+        self.assertTrue(covered.all())
 
     def test_coherent_print_geometry_is_clear(self):
         image = _plate()

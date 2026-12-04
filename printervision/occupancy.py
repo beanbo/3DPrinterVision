@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
+from .geometry import BedView
 from .telemetry import coordinates, fresh
 
 
@@ -173,11 +174,13 @@ def _align(frame: Frame, reference: Reference) -> tuple[float, int, int, float]:
     return best
 
 
-def _clusters(mask: np.ndarray) -> list[tuple[int, tuple[int, int, int, int]]]:
+def _clusters(mask: np.ndarray, *, opening: bool = True, minimum: int = 12) -> list[tuple[int, tuple[int, int, int, int]]]:
     # This opening removes isolated JPEG noise while keeping narrow printed strips.
-    filtered = Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-    grid = np.asarray(filtered).copy()
-    width, height = SIZE
+    grid = mask.astype(np.uint8)
+    if opening:
+        filtered = Image.fromarray(grid).filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
+        grid = np.asarray(filtered).copy()
+    height, width = grid.shape
     components = []
     for sy, sx in zip(*np.nonzero(grid)):
         if not grid[sy, sx]:
@@ -194,9 +197,53 @@ def _clusters(mask: np.ndarray) -> list[tuple[int, tuple[int, int, int, int]]]:
                 if 0 <= yy < height and 0 <= xx < width and grid[yy, xx]:
                     grid[yy, xx] = 0
                     pending.append((yy, xx))
-        if count >= 12:
+        if count >= minimum:
             components.append((count, (x0, y0, x1 + 1, y1 + 1)))
     return sorted(components, reverse=True)
+
+
+def _reject_pei_speckles(pigment, chroma_error, luma_delta, actual_colors, bias, reference, rows, cols):
+    """Weak, isoluminant colour is ambiguous when the same PEI grain is present nearby."""
+    weak = np.flatnonzero(pigment & (abs(luma_delta) <= 12) & (chroma_error <= 35))
+    if not len(weak):
+        return
+    sample_rows, sample_cols = rows[weak], cols[weak]
+    target = actual_colors[weak] - bias
+    explained = np.zeros(len(weak), dtype=bool)
+    for dy in range(-2, 3):
+        y = np.clip(sample_rows + dy, 0, SIZE[1] - 1)
+        for dx in range(-2, 3):
+            x = np.clip(sample_cols + dx, 0, SIZE[0] - 1)
+            distance = abs(reference.frame.chroma[y, x] - target).max(axis=1)
+            explained |= reference.mask[y, x] & (distance <= 13)
+    pigment[weak[explained]] = False
+
+
+def confirm_thin_trace(result: dict, current: BedView, previous: BedView) -> dict:
+    """Recover a thin, freshly visible sliver at the edge of a previously measured part."""
+    if (result["status"] != "unavailable" or previous.evidence.get("signal") != "pigment"
+            or current.size != previous.size or current.evidence["reference"] != previous.evidence["reference"]):
+        return result
+    sx, sy = SIZE[0] / current.size[0], SIZE[1] / current.size[1]
+    for x0, y0, x1, y1 in previous.evidence["regions"]:
+        left, top = max(0, round(x0 * sx)), max(0, round(y0 * sy))
+        right, bottom = min(SIZE[0], round(x1 * sx)), min(SIZE[1], round(y1 * sy))
+        prior_box = np.s_[top:bottom, left:right]
+        old_ink = previous.chroma[prior_box][previous.pigment[prior_box]]
+        if len(old_ink) < 12:
+            continue
+        left, top = max(0, left - 5), max(0, top - 5)
+        crop = np.s_[top:min(SIZE[1], bottom + 5), left:min(SIZE[0], right + 5)]
+        matches = current.pigment[crop] & (abs(current.chroma[crop] - np.median(old_ink, axis=0)).max(axis=2) <= 18)
+        for count, (x0, y0, x1, y1) in _clusters(matches, opening=False, minimum=4):
+            if max(x1 - x0, y1 - y0) < 4:
+                continue
+            box = [round((left + x0) / sx), round((top + y0) / sy),
+                   round((left + x1) / sx), round((top + y1) / sy)]
+            current.evidence.update(signal="continuing pigment", regions=[box], trace_pixels=count)
+            return {**result, "status": "candidate", "score": round(count / current.evidence["surface_pixels"], 5),
+                    "reason": "A visible trace matches the preceding part in colour and position"}
+    return result
 
 
 class BedModel:
@@ -239,27 +286,28 @@ class BedModel:
         photo = min(photo_matches, key=lambda entry: entry[0], default=None)
         return best, photo
 
-    def _compare(self, frame: Frame, size: tuple[int, int], reference: Reference, registration: tuple) -> dict:
+    def _compare(self, frame: Frame, size: tuple[int, int], reference: Reference,
+                 registration: tuple) -> tuple[dict, BedView | None]:
         cost, back, front, support = registration
         if cost > 35 and (support < 0.4 or cost > 48):
             return {"status": "unavailable", "score": None, "reason": "The bed does not match a calibrated view",
-                    "evidence": {"fit": round(cost, 2) if np.isfinite(cost) else None}}
+                    "evidence": {"fit": round(cost, 2) if np.isfinite(cost) else None}}, None
 
         # Inverse-map target rows so stretching the surface does not tear narrow components apart.
         scale = 1 + (front - back) / reference.depth
         if scale <= 0:
-            return {"status": "unavailable", "score": None, "reason": "Invalid projected bed geometry"}
+            return {"status": "unavailable", "score": None, "reason": "Invalid projected bed geometry"}, None
         source_y = np.rint(reference.back + (np.arange(SIZE[1]) - reference.back - back) / scale).astype(int)
         valid = (source_y >= 0) & (source_y < SIZE[1])
         surface = reference.mask[np.clip(source_y, 0, SIZE[1] - 1)] & valid[:, None]
         yy, xx = np.nonzero(surface)
         if len(yy) < 120:
-            return {"status": "unavailable", "score": None, "reason": "Insufficient visible bed area"}
+            return {"status": "unavailable", "score": None, "reason": "Insufficient visible bed area"}, None
         rr = source_y[yy]
         actual = frame.tone[yy, xx]
         expected = reference.frame.tone[rr, xx]
         if np.quantile(actual, 0.7) < 22 or np.median(actual) < max(12, np.median(expected) * 0.27):
-            return {"status": "unavailable", "score": None, "reason": "The bed is too dark"}
+            return {"status": "unavailable", "score": None, "reason": "The bed is too dark"}, None
         signed = actual - expected
         tone = signed - np.median(signed)
         colors = frame.chroma[yy, xx] - reference.frame.chroma[rr, xx]
@@ -270,6 +318,8 @@ class BedModel:
         chroma = np.abs(colors - bias).max(axis=1)
         color_noise = float(np.median(chroma[neutral])) if enough_neutral else 5
         pigment = (chroma > max(17, 4 * color_noise)) & (saturation > 23)
+        raw_pigment = pigment.copy() if reference.full_bed else None
+        _reject_pei_speckles(pigment, chroma, tone, frame.chroma[yy, xx], bias, reference, rr, xx)
         limit = max(18.0, 3.6 * float(np.median(abs(tone))))
         carriage = frame.tone[25:81] - reference.frame.tone[25:81]
         carriage_change = float(np.mean(abs(carriage - np.median(carriage)) > 22))
@@ -279,6 +329,7 @@ class BedModel:
         foreground &= ~reference.markings[rr, xx]
         mask = np.zeros((SIZE[1], SIZE[0]), dtype=bool)
         mask[yy, xx] = pigment
+        pigment_mask = mask.copy()
         colored = _clusters(mask)
         mask[yy, xx] |= foreground
         blobs = _clusters(mask)
@@ -300,6 +351,11 @@ class BedModel:
             evidence["inspection_pose"] = reference.inspection_pose
         if reference.full_bed:
             evidence["clearance_area"] = "printable footprint"
+        evidence["surface_pixels"] = len(rr)
+        exposed = np.zeros_like(mask)
+        exposed[yy, xx] = ((abs(tone) <= np.clip(2.5 * np.median(abs(tone)), 10, 18))
+                           & (chroma <= np.clip(2.5 * color_noise, 9, 16)) & ~mask[yy, xx])
+        view = BedView(size, evidence, mask.copy(), pigment_mask, frame.chroma, exposed)
         result = {"status": "unavailable", "score": None, "evidence": evidence}
         settled = cost < 8 and support >= 0.8 and carriage_change < 0.05
         area_threshold = self.threshold / 6 if settled else self.threshold
@@ -307,10 +363,16 @@ class BedModel:
         if color_present or score >= area_threshold:
             evidence["signal"] = "pigment" if color_present else "brightness"
             return {**result, "status": "candidate", "score": round(score, 5),
-                    "reason": "A connected region differs from the empty bed"}
+                    "reason": "A connected region differs from the empty bed"}, view
         if (not reference.full_bed or np.min(poly_y) <= 0 or np.max(poly_y) >= SIZE[1] - 1
                 or np.min(reference.polygon[:, 0]) <= 0 or np.max(reference.polygon[:, 0]) >= SIZE[0] - 1):
-            return {**result, "reason": "Only part of the printable bed is verified visible"}
+            return {**result, "reason": "Only part of the printable bed is verified visible"}, view
+        # A nearby matching grain weakens the positive evidence. It does not
+        # certify an entire connected patch as bare at this exact position.
+        if not blobs and np.any(raw_pigment != pigment):
+            mask[yy, xx] = raw_pigment | foreground
+            if _clusters(mask):
+                return {**result, "reason": "Unresolved pigment on the inspected surface"}, view
         # A small unclassified change (including on a bed marking) must still veto clearance.
         unexplained_color = chroma > 12
         for sample in reference.empty_chroma:
@@ -327,17 +389,21 @@ class BedModel:
         local_change = Image.fromarray(mask.astype(np.uint8) * 255).filter(ImageFilter.BoxBlur(2))
         if (blobs or cost > 12 or support < 0.65 or carriage_change > 0.07 or abs(np.median(signed)) > 22
                 or np.max(np.asarray(local_change)) > 115 or np.quantile(abs(tone), 0.97) > 22):
-            return {**result, "reason": "The whole bed cannot be confirmed unobstructed"}
+            return {**result, "reason": "The whole bed cannot be confirmed unobstructed"}, view
         evidence["empty_surface"] = True
-        return {**result, "reason": "Waiting for a second comparable full-bed view"}
+        return {**result, "reason": "Waiting for a second comparable full-bed view"}, view
 
     def predict(self, image: Image.Image, printer: dict | None = None, previous_empty: dict | None = None) -> dict:
+        return self.inspect(image, printer, previous_empty)[0]
+
+    def inspect(self, image: Image.Image, printer: dict | None = None,
+                previous_empty: dict | None = None) -> tuple[dict, BedView | None]:
         if abs(image.width / image.height - 16 / 9) > 0.05:
-            return {"status": "unavailable", "score": None, "reason": "Unexpected camera aspect ratio"}
+            return {"status": "unavailable", "score": None, "reason": "Unexpected camera aspect ratio"}, None
         frame = _frame(image)
         low, high = np.quantile(frame.tone[78:174, 12:307], (0.10, 0.95))
         if high < 28 or (high < 70 and high - low < 12):
-            return {"status": "unavailable", "score": None, "reason": "Insufficient light or visible bed contrast"}
+            return {"status": "unavailable", "score": None, "reason": "Insufficient light or visible bed contrast"}, None
         printer = printer or {}
         is_fresh = fresh(printer)
         head = printer.get("head") if isinstance(printer.get("head"), dict) else {}
@@ -346,27 +412,28 @@ class BedModel:
         homed_pose = pose if is_fresh and isinstance(axes, str) and all(axis in axes for axis in "xyz") else None
         match, photo_match = self._match(frame, head.get("z") if is_fresh else None, homed_pose)
         result = {"status": "unavailable", "score": None, "reason": "No reference for the current bed height"}
+        view = None
         if match is not None:
             _, registration, reference, matches_z = match
-            result = self._compare(frame, image.size, reference, registration)
+            result, view = self._compare(frame, image.size, reference, registration)
         if result["status"] == "unavailable" and photo_match is not None:
             _, registration, photo_reference, _ = photo_match
-            colored = self._compare(frame, image.size, photo_reference, registration)
+            colored, photo_view = self._compare(frame, image.size, photo_reference, registration)
             if colored["status"] == "candidate" and colored["evidence"].get("signal") == "pigment":
                 colored["evidence"]["pose_source"] = "rim and chamber appearance"
-                return colored
+                return colored, photo_view
         if match is None:
-            return result
+            return result, view
         evidence = result.get("evidence", {})
         if not evidence.get("empty_surface"):
-            return result
+            return result, view
         idle = printer.get("status_name") == "Idle" and not any(
             printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
         if not matches_z or not is_fresh or not idle or printer.get("light") != 1 or pose is None:
-            return {**result, "reason": "A fresh illuminated idle pose is required to confirm an empty bed"}
+            return {**result, "reason": "A fresh illuminated idle pose is required to confirm an empty bed"}, view
         evidence.update(empty_view=True, pose=pose, job=printer.get("uuid") or printer.get("filename"))
         if (previous_empty and previous_empty.get("empty_view") and previous_empty["reference"] == reference.name
                 and previous_empty["job"] == evidence["job"] and math.dist(previous_empty["pose"], pose) <= 0.5):
             return {**result, "status": "clear", "score": evidence["surface_score"],
-                    "reason": "Two comparable unobstructed full-bed views match the empty reference"}
-        return result
+                    "reason": "Two comparable unobstructed full-bed views match the empty reference"}, view
+        return result, view

@@ -12,7 +12,8 @@ import time
 from PIL import Image
 
 from .detachment import active_print, detect_detachment, pose_distance
-from .occupancy import BedModel
+from .geometry import BedView
+from .occupancy import BedModel, confirm_thin_trace
 from .spaghetti import detect_spaghetti, review_spaghetti_photo
 from .telemetry import coordinates, same_print
 
@@ -62,7 +63,7 @@ class PreviousFrame:
     printer: dict | None
     captured_at: datetime
     minute: int
-    empty_view: dict | None = None
+    bed_view: BedView | None = None
 
 
 class Analyzer:
@@ -73,11 +74,11 @@ class Analyzer:
         self.detachment_lookback = max_gap if detachment_lookback is None else detachment_lookback
         self.print_history: deque[PreviousFrame] = deque(maxlen=4)
 
-    def _detachment_reference(self, printer: dict, captured_at: datetime) -> PreviousFrame | None:
+    def _detachment_references(self, printer: dict, captured_at: datetime) -> list[PreviousFrame]:
         head = coordinates(printer)
         if head is None:
-            return None
-        best, best_distance = None, float("inf")
+            return []
+        candidates = []
         for frame in reversed(self.print_history):
             elapsed = (captured_at - frame.captured_at).total_seconds()
             if elapsed > self.detachment_lookback:
@@ -85,21 +86,57 @@ class Analyzer:
             old_head = coordinates(frame.printer)
             if old_head is None or not same_print(printer, frame.printer):
                 continue
-            distance = pose_distance(head, old_head)
-            if distance is not None and distance < best_distance:
-                best, best_distance = frame, distance
-        return best
+            if self.bed and frame.bed_view is None:
+                continue
+            distance = pose_distance(head, old_head, registered=self.bed is not None)
+            if distance is not None:
+                candidates.append((distance, frame))
+        return [frame for _, frame in sorted(candidates, key=lambda pair: pair[0])]
 
     @staticmethod
-    def _run(detector, *args) -> dict:
+    def _checked(result: dict) -> dict:
+        if result.get("status") not in STATUSES:
+            raise ValueError("Invalid detection status")
+        json.dumps(result, allow_nan=False)
+        return result
+
+    @classmethod
+    def _run(cls, detector, *args) -> dict:
         try:
-            result = detector(*args)
-            if result.get("status") not in STATUSES:
-                raise ValueError("Invalid detection status")
-            json.dumps(result, allow_nan=False)
-            return result
+            return cls._checked(detector(*args))
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}
+
+    def _occupancy(self, image, printer, previous: BedView | None) -> tuple[dict, BedView | None]:
+        if self.bed is None:
+            return unavailable("No empty-bed calibration"), None
+        try:
+            result, view = self.bed.inspect(image, printer, previous.evidence if previous else None)
+            return self._checked(result), view
+        except Exception as error:
+            return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}, None
+
+    def _detachment(self, image, printer, view, candidates):
+        if not candidates:
+            return self._run(detect_detachment, image, None, printer, None)
+        attempts = []
+        first = None
+        for earlier in candidates:
+            pair = (view, earlier.bed_view) if self.bed else None
+            result = self._run(detect_detachment, image, earlier.image, printer, earlier.printer, pair)
+            result.setdefault("evidence", {})["compared_minute"] = earlier.minute
+            attempts.append(earlier.minute)
+            if first is None:
+                first = result
+            if result["status"] != "unavailable" or result["reason"] == "Detector error":
+                break
+            if not self.bed or view is None:
+                break
+        else:
+            result = first
+        if len(attempts) > 1:
+            result["evidence"]["attempted_minutes"] = attempts
+        return result
 
     def observe(self, row: dict, image: Image.Image | None, error: str | None = None) -> dict:
         started = time.perf_counter()
@@ -115,10 +152,11 @@ class Analyzer:
         printing = not completion_photo and active_print(printer)
         if not contiguous or not printing or not active_print(prev_printer) or not same_print(printer, prev_printer):
             self.print_history.clear()
-        comparison = self._detachment_reference(printer, captured_at) if self.print_history else None
+        comparisons = self._detachment_references(printer, captured_at) if self.print_history else []
         # Preserve the specific abstention reason when the immediate pose is unsuitable.
-        if comparison is None and contiguous and (captured_at - prior.captured_at).total_seconds() <= self.detachment_lookback:
-            comparison = prior
+        if not comparisons and contiguous and (captured_at - prior.captured_at).total_seconds() <= self.detachment_lookback:
+            comparisons = [prior]
+        view = None
         if image is None:
             results = {name: unavailable(error or "No frame was captured") for name in DETECTORS}
         elif completion_photo:
@@ -126,20 +164,21 @@ class Analyzer:
             results = {"occupancy": occupancy, "spaghetti": self._run(review_spaghetti_photo, image, occupancy),
                        "detachment": unavailable("A completion photo has no comparable earlier pose")}
         else:
+            occupancy, view = self._occupancy(image, printer, prior.bed_view if contiguous else None)
+            if (self.print_history and view and prior.bed_view
+                    and printer.get("light") == prev_printer.get("light")):
+                head, previous_head = coordinates(printer), coordinates(prev_printer)
+                if head and previous_head and abs(head[2] - previous_head[2]) <= 1:
+                    occupancy = self._run(confirm_thin_trace, occupancy, view, prior.bed_view)
             results = {
-                "occupancy": self._run(self.bed.predict, image, printer, prior.empty_view if contiguous else None)
-                if self.bed else unavailable("No empty-bed calibration"),
-                "detachment": self._run(detect_detachment, image, comparison.image if comparison else None,
-                                        printer, comparison.printer if comparison else None),
-                "spaghetti": self._run(detect_spaghetti, image, prev_image, printer, prev_printer),
+                "occupancy": occupancy,
+                "detachment": self._detachment(image, printer, view, comparisons),
+                "spaghetti": self._run(detect_spaghetti, image, prev_image, printer, prev_printer,
+                                       (view, prior.bed_view if contiguous else None) if self.bed else None),
             }
-            if comparison is not None:
-                results["detachment"].setdefault("evidence", {})["compared_minute"] = comparison.minute
-        evidence = results["occupancy"].get("evidence", {})
-        empty_view = evidence if evidence.get("empty_view") else None
         self.previous = None
         if image is not None and captured_at and not completion_photo:
-            self.previous = PreviousFrame(image, printer, captured_at, minute, empty_view)
+            self.previous = PreviousFrame(image, printer, captured_at, minute, view)
         if printing and self.previous:
             self.print_history.append(self.previous)
         else:

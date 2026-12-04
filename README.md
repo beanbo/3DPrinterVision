@@ -12,7 +12,9 @@ Local computer vision for a 3D printer camera. The first adapter supports the El
 
 All detectors run on CPU with NumPy and Pillow. A `candidate` is a frame to review. For occupancy, `clear` requires two fresh, consecutive illuminated idle views of the entire printable area in the same pose. For the other detectors it means the observed frames showed no matching failure pattern. `unavailable` records the reason for an inconclusive decision. Scores are heuristic.
 
-The current one-minute interval provides a low-load record. Short failures can happen between samples, and normal motion may make successive frames unsuitable for comparison. Confirmed examples and false alarms should be reviewed by print, since adjacent frames share the same conditions. The first spaghetti prototype has been exercised on a historical failure clip and normal frames. The detachment prototype has synthetic motion checks and still needs labeled physical examples.
+With a configured empty-bed calibration, both temporal detectors use the plate outline registered in the current frame. The spaghetti detector looks for irregular strands with exposed plate visible between them. The displacement check compares overlapping views of the earlier material and can identify the bare plate where a part previously stood. Each detector abstains if the relevant area cannot be compared.
+
+The current one-minute interval provides a low-load record. Short failures can happen between samples, and normal motion may make successive frames unsuitable for comparison. Confirmed examples and false alarms should be reviewed by print, since adjacent frames share the same conditions. Spaghetti has been observed in a historical failure clip. The displacement comparison has also been checked on filmed post-print removals. Measuring its sensitivity to spontaneous detachment requires labeled failures during printing.
 
 ## Run locally
 

@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -80,6 +81,79 @@ class OccupancyTests(unittest.TestCase):
         ImageDraw.Draw(changed).rectangle((196, 184, 209, 195), fill=(200, 200, 200))
         for minute in (1, 2):
             self.assertNotEqual(self.observe(analyzer, minute, changed)["status"], "clear")
+
+    def test_only_nearby_matching_plate_grains_explain_weak_pigment(self):
+        chroma = np.zeros((180, 320, 2), dtype=np.float32)
+        chroma[100, 48] = (28, 18)
+        reference = SimpleNamespace(frame=SimpleNamespace(chroma=chroma), mask=np.ones((180, 320), bool))
+        pigment = np.ones(4, dtype=bool)
+        occupancy._reject_pei_speckles(pigment, np.array([28, 28, 28, 45]), np.array([1, 1, 24, 1]),
+                                       np.tile([28, 18], (4, 1)), 0, reference,
+                                       np.full(4, 100), np.array([50, 54, 50, 50]))
+        self.assertEqual(pigment.tolist(), [False, True, True, True])
+
+    def test_thin_trace_requires_new_pixels_and_a_continuous_job(self):
+        colour = (130, 90, 68)
+        footprint, trace = self.empty.copy(), self.empty.copy()
+        ImageDraw.Draw(footprint).rectangle((220, 163, 251, 190), fill=colour)
+        ImageDraw.Draw(trace).rectangle((226, 174, 235, 180), fill=colour)
+        state = {"status": 2, "status_name": "Printing", "state": "printing", "uuid": "job-a", "current_layer": 3}
+        for minute, image, change, expected in (
+                (1, trace, {}, "candidate"), (1, self.empty, {}, "unavailable"),
+                (2, trace, {}, "unavailable"), (1, trace, {"uuid": "job-b"}, "unavailable"),
+                (1, trace, {"light": 0}, "unavailable"), (1, trace, {"head": None}, "unavailable")):
+            with self.subTest(minute=minute, change=change, expected=expected):
+                analyzer = self.analyzer(full_bed=False)
+                self.assertEqual(self.observe(analyzer, 0, footprint, **state)["status"], "candidate")
+                result = self.observe(analyzer, minute, image, **{**state, **change})
+                self.assertEqual(result["status"], expected, result)
+                if expected == "candidate":
+                    self.assertEqual(result["evidence"]["signal"], "continuing pigment")
+                    self.assertTrue(any(x0 <= 231 < x1 and y0 <= 177 < y1
+                                        for x0, y0, x1, y1 in result["evidence"]["regions"]))
+
+    def test_suppressing_weak_pigment_cannot_certify_a_connected_patch_as_clear(self):
+        y, x = np.indices((360, 640))
+        base = np.asarray(self.empty, dtype=np.int16)
+        patch = (x >= 220) & (x < 274) & (y >= 190) & (y < 244)
+        grains = patch & ((x // 6) % 2 == 0)
+        pixels = base.copy()
+        pixels[:, :, 2] += 27 * grains
+        pixels[:, :, 0] -= 9 * grains
+        Image.fromarray(pixels.astype("uint8")).save(self.root / "ref.png")
+        # An alternative empty visit explains the colour at individual pixels.
+        # Joining those grains into one new patch still has to veto clearance.
+        joined = (x >= 228) & (x < 255) & (y >= 199) & (y < 227)
+        pixels[:, :, 2][joined] = base[:, :, 2][joined] + 27
+        pixels[:, :, 0][joined] = base[:, :, 0][joined] - 9
+        changed = Image.fromarray(pixels.astype("uint8"))
+        changed.save(self.root / "extra.png")
+        analyzer = self.analyzer(full_bed=True, inspection_pose=[0, 0, 12], empty_chroma_samples=["extra.png"])
+        for minute in (0, 1):
+            result = self.observe(analyzer, minute, changed, homed_axes="xyz")
+            self.assertEqual(result["status"], "unavailable")
+            self.assertIn("Unresolved pigment", result["reason"])
+
+    def test_registered_comparison_reaches_the_rear_footprint_at_high_z(self):
+        analyzer = self.analyzer(full_bed=False, z_range=[0, 160])
+        part = self.empty.copy()
+        ImageDraw.Draw(part).rectangle((225, 161, 311, 185), fill=(187, 89, 49))
+        state = {**self.idle, "status": 2, "status_name": "Printing", "state": "printing",
+                 "uuid": "job-a", "current_layer": 92, "head": {"x": 20, "y": 45, "z": 80}}
+        observations = []
+        for minute, image in enumerate((part, part, self.empty)):
+            row = {"minute": minute, "time": f"2026-12-01T10:0{minute}:00+03:00", "printer": state}
+            observations.append(analyzer.observe(row, image)["detectors"])
+        self.assertEqual(observations[0]["detachment"]["status"], "unavailable")
+        self.assertEqual(observations[1]["detachment"]["status"], "clear")
+        self.assertEqual(observations[1]["spaghetti"]["status"], "clear")
+        loss = observations[2]["detachment"]
+        self.assertEqual(loss["status"], "candidate", loss)
+        self.assertEqual(loss["evidence"]["view_source"], "registered plate")
+        x0, y0, x1, y1 = loss["evidence"]["from_box"]
+        self.assertTrue(x0 <= 268 < x1 and y0 <= 173 < y1)
+        self.assertGreaterEqual(loss["evidence"]["returned_pixels"], 45)
+        json.dumps(loss, allow_nan=False)
 
     def test_surveyed_view_requires_the_measured_head_position_and_homed_axes(self):
         analyzer = self.analyzer(full_bed=True, inspection_pose=[0, 0, 12])
