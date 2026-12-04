@@ -1,7 +1,7 @@
 """CPU-only foreground model calibrated on verified empty CC2 build plates."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import math
 from pathlib import Path
@@ -13,8 +13,9 @@ from .clearance import (
     InspectionSample, _sensor_levels, aligned_inspection_image, check_native_surface, inspection_sample, native_confirmation,
 )
 from .geometry import BedView, _clusters
-from .photo import fine_reference, review_material
-from .print_material import explained_regions, visible_print_material
+from .photo import _interior, fine_reference, review_material
+from .plate_alignment import align_plate, explains_foreground, explains_trace, pale_regions
+from .print_material import _half, _native_image, _texture_detail, explained_regions, plausible_coating_grain, visible_print_material
 from .telemetry import active_print, coordinates, fresh, idle
 
 
@@ -404,9 +405,12 @@ class BedModel:
         parked = (printer and fresh(printer) and idle(printer) and printer.get("light") == 1
                   and not (view and view.evidence.get("empty_surface")))
         if still or parked:
-            return self._review_chamber(frame, image, result, view,
-                                        "single completion photo" if still else "illuminated idle camera",
-                                        None if still else previous_stationary, self._surface_match(frame))
+            basis = "single completion photo" if still else "illuminated idle camera"
+            supplemental = self._surface_match(frame)
+            initial_view = view
+            result, view = self._review_chamber(frame, image, result, view, basis,
+                                                None if still else previous_stationary, supplemental)
+            return self._refine_partial(frame, image, result, view, initial_view, supplemental, basis)
         if active_print(printer) and printer.get("light") == 1:
             return self._review_print_surface(frame, image, result, view)
         return result, view
@@ -420,10 +424,15 @@ class BedModel:
         return best
 
     def _review_print_surface(self, frame, image, result, view):
+        supplemental = self._surface_match(frame)
+        initial_view = view
+        result, view = self._print_surface_evidence(frame, image, result, view, supplemental)
+        return self._refine_partial(frame, image, result, view, initial_view, supplemental, "illuminated active camera")
+
+    def _print_surface_evidence(self, frame, image, result, view, supplemental):
         reference = next((r for r in self.references if view and r.name == view.evidence["reference"]), None)
         fit = result.get("evidence", {}).get("fit")
         limit = min(11.0, fit if fit is not None else 11.0)
-        supplemental = self._surface_match(frame)
         if supplemental and supplemental[0][0] < limit:
             trial, sample = supplemental
             observed, measured_view = self._compare(frame, image.size, sample, trial)
@@ -450,6 +459,122 @@ class BedModel:
                     visible = (abs(frame.chroma[area]).max(axis=2) > 30) | (patch >= 132)
                     if visible.sum() >= max(40, 0.16 * patch.size):
                         return observed, None
+        return result, view
+
+    def _refine_partial(self, frame, image, result, view, initial_view, supplemental, basis):
+        evidence = result.get("evidence", {})
+        trace = evidence.get("signal") == "filament trace" and not evidence.get("confirmed_by_previous_pigment")
+        matte = evidence.get("signal") == "local print material" and bool(evidence.get("matte_boxes"))
+        if ((view is None and not trace) or image.width < 480 or (view and view.evidence.get("full_bed")) or
+                result["status"] not in ("candidate", "unavailable")):
+            return result, view
+        boxes = evidence.get("regions", [])
+        if result["status"] == "candidate" and not (trace or matte):
+            # Independently measured material and substantial interior regions
+            # already establish occupancy. Revisit small or peripheral coarse alarms.
+            if result["evidence"].get("signal") not in ("brightness", "pigment") or not boxes:
+                return result, view
+            disputed_sheet = (initial_view is not None and initial_view.evidence["reference"] != view.evidence["reference"]
+                              and not initial_view.evidence.get("signal"))
+            if not disputed_sheet:
+                inner = _interior(view.surface_mask(SIZE), 8)
+                for box in boxes:
+                    x, y, right, bottom = [round(v * SIZE[i % 2]/image.size[i % 2]) for i, v in enumerate(box)]
+                    area = np.s_[max(0, y):min(180, bottom), max(0, x):min(320, right)]
+                    support = view.foreground[area]
+                    if support.sum() >= 48 and np.count_nonzero(inner[area] & support) >= 0.50*support.sum():
+                        return result, view
+        options = [supplemental] if supplemental and supplemental[0][0] <= 20 else []
+        for existing in (view, initial_view):
+            if existing is None:
+                continue
+            data = existing.evidence
+            current = next((r for r in self.references + self.photo_surfaces if r.name == data["reference"]), None)
+            if (not current or current.full_bed or current.inspection_pose is not None or data["fit"] > 22
+                    or data["rim_support"] < 0.55 or any(r is current for _, r in options)):
+                continue
+            scale = SIZE[1]/image.height
+            options.append(((data["fit"], round(data["rear_shift_px"]*scale),
+                             round(data["shift_px"]*scale), data["rim_support"]), current))
+        if not options:
+            return result, view
+        rgb = _native_image(image)
+        detail = _texture_detail(_half(_sensor_levels(rgb)[:, :, 0]))
+        for fit, reference in options:
+            alignment = align_plate(reference, fit, detail)
+            if alignment is None:
+                continue
+            rectified_image = alignment.rectify(rgb)
+            rectified = _frame(rectified_image)
+            optical, measured = self._compare(rectified, rectified_image.size, reference, (fit[0], 0, 0, fit[3]))
+            if measured is None:
+                continue
+            patches = pale_regions(rectified_image, reference, measured, alignment)
+            if patches:
+                material = measured.foreground.copy()
+                for _, _, y, x in patches:
+                    material[y, x] = True
+                measured = replace(measured, foreground=material, exposed=measured.exposed & ~material)
+                pale = [alignment.camera_box(p[1], image.size) for p in patches]
+                if matte:
+                    # Preserve independently measured dark facets for temporal comparisons.
+                    # Prefer the directly observed pale outline when it extends beyond the glint.
+                    old_boxes = view.evidence["regions"]
+                    def overlap(a, b):
+                        return max(0, min(a[2], b[2])-max(a[0], b[0])) * max(0, min(a[3], b[3])-max(a[1], b[1]))
+                    extra = [b for b in pale if any(overlap(a, b) for a in old_boxes)
+                             and max(overlap(a, b) for a in old_boxes) < 0.75*(b[2]-b[0])*(b[3]-b[1])]
+                    if not extra:
+                        continue
+                    combined = extra + [a for a in old_boxes if not any(overlap(a, b) for b in extra)]
+                    details = {**view.evidence, "regions": combined, "registered_pale_regions": extra}
+                    current_material = alignment.on_camera(material) | view.foreground
+                    return {**result, "evidence": details}, replace(view, evidence=details, foreground=current_material,
+                                                                    exposed=view.exposed & ~current_material)
+                camera = alignment.camera_view(measured, frame, image.size, {
+                    "basis": basis, "signal": "registered pale material", "regions": pale})
+                if result["status"] == "candidate":
+                    def separate(old):
+                        x, y, right, bottom = old
+                        return not any(min(right, b[2]) > max(x, b[0]) and min(bottom, b[3]) > max(y, b[1]) for b in pale)
+                    for old in boxes:
+                        if not separate(old):
+                            continue
+                        if trace:
+                            native = [round(v * (360/image.height if i % 2 else 640/image.width)) for i, v in enumerate(old)]
+                            explained = explains_trace(rectified_image, alignment, reference, [native])
+                        else:
+                            explained = explains_foreground(alignment, reference, rectified, measured, view, [old])
+                        if explained:
+                            continue
+                        if evidence.get("signal") == "pigment" and plausible_coating_grain(image, old):
+                            camera.evidence.setdefault("unconfirmed_regions", []).append(old)
+                            continue
+                        camera.evidence["regions"].append(old)
+                        if view is not None:
+                            x, y, right, bottom = [round(v*SIZE[i % 2]/image.size[i % 2]) for i, v in enumerate(old)]
+                            area = np.s_[max(0, y):min(180, bottom), max(0, x):min(320, right)]
+                            camera.foreground[area] |= view.foreground[area]
+                            camera.pigment[area] |= view.pigment[area]
+                            camera.exposed[area] &= ~view.foreground[area]
+                pixels = sum(p[0] for p in patches)
+                return {"status": "candidate", "score": round(pixels/(4*measured.evidence["surface_pixels"]), 5),
+                        "reason": "A compact pale feature is locally distinct from the aligned empty plate",
+                        "evidence": camera.evidence}, camera
+            if result["status"] == "candidate" and not matte and optical["status"] != "candidate":
+                if trace:
+                    native_boxes = [[round(value * (360/image.height if i % 2 else 640/image.width))
+                                     for i, value in enumerate(box)] for box in boxes]
+                    explained = explains_trace(rectified_image, alignment, reference, native_boxes)
+                else:
+                    explained = explains_foreground(alignment, reference, rectified, measured, view, boxes)
+                if not explained:
+                    continue
+                camera = alignment.camera_view(measured, frame, image.size,
+                                               {"basis": basis, "regions": [], "explained_regions": boxes})
+                camera.evidence.pop("signal", None)
+                return {"status": "unavailable", "score": None, "evidence": camera.evidence,
+                        "reason": "The apparent foreground is explained by the measured sheet and its front edge"}, camera
         return result, view
 
     def _review_chamber(self, frame, image, result, view, basis, previous_stationary, supplemental):

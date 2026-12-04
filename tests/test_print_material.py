@@ -9,7 +9,10 @@ from PIL import Image, ImageDraw
 
 from printervision.occupancy import BedModel, _frame
 from printervision.pipeline import Analyzer
-from printervision.print_material import _coating_repeats, _texture_detail, continuing_matte_face, explained_regions, visible_print_material
+from printervision.print_material import (
+    _coating_repeats, _texture_detail, continuing_matte_face, explained_regions, plausible_coating_grain,
+    visible_print_material,
+)
 
 
 class ActiveMaterialTests(unittest.TestCase):
@@ -92,6 +95,12 @@ class ActiveMaterialTests(unittest.TestCase):
         box = (136, 108, 143, 125)
         self.assertTrue(_coating_repeats(current, reference, box))
         self.assertFalse(_coating_repeats(current, np.zeros_like(reference), box))
+
+    def test_a_secondary_solid_coloured_piece_does_not_match_the_coating_grain(self):
+        image = self.empty.copy()
+        box = [143, 228, 157, 238]
+        ImageDraw.Draw(image).rectangle(box, fill=(104, 49, 124))
+        self.assertFalse(plausible_coating_grain(image, box))
 
 
 if __name__ == "__main__":

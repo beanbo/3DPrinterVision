@@ -31,6 +31,30 @@ def _native_image(image):
     return rgb if rgb.size == (640, 360) else rgb.resize((640, 360), Image.Resampling.BILINEAR)
 
 
+def plausible_coating_grain(image, box):
+    """Distinguish a small secondary colour hint from a newly verified solid feature."""
+    x, y, right, bottom = [round(v * (360/image.height if i % 2 else 640/image.width)) for i, v in enumerate(box)]
+    if (right-x)*(bottom-y) > 230 or min(right-x, bottom-y) < 2:
+        return False
+    left, top = max(x-9, 0), max(y-9, 0)
+    sample = _native_image(image).crop((left, top, min(640, right+9), min(360, bottom+9)))
+    levels = _sensor_levels(sample)
+    core = np.zeros(levels.shape[:2], dtype=bool)
+    core[y-top:bottom-top, x-left:right-left] = True
+    if core.sum() < 12 or (~core).sum() < 60:
+        return False
+    patch, ring = levels[core], levels[~core]
+    light = np.quantile(patch[:, 0], (0.35, 0.65)) - np.quantile(ring[:, 0], (0.35, 0.65))
+    center = np.median(patch[:, 1:], axis=0) - np.median(ring[:, 1:], axis=0)
+    direction = center/max(1, np.linalg.norm(center))
+    if abs(light).max() > 8 or np.median(patch[:, 1:] @ direction) > np.quantile(ring[:, 1:] @ direction, 0.9) + 4:
+        return False
+    grey = sample.convert("L")
+    grain = abs(np.asarray(grey, dtype=np.int16) - np.asarray(grey.filter(ImageFilter.GaussianBlur(1.5)), dtype=np.int16))
+    exterior = np.median(grain[~core])
+    return bool(exterior >= 4 and 0.62*exterior <= np.median(grain[core]) <= 1.65*exterior)
+
+
 def _explained(levels, reference, mapped, bias, rows, cols):
     if not len(rows):
         return False

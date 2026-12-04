@@ -20,6 +20,8 @@ The current one-minute interval provides a low-load record. Short failures can h
 
 During an illuminated print, occupancy can localize a narrow coloured extrusion or a matte face next to a reflective edge. It compares the feature to the measured empty sheet, including known decorative patterns. When the carriage shades a dark part, two distinct contour patches visible in both images can confirm its location using one of the preceding two continuous samples of the same job. If the plate outline is hidden, the camera can still identify a sufficiently bright or coloured part against calibrated chamber landmarks.
 
+On a partial view, the camera can refine the position of a measured sheet using its visible texture in two dimensions. Separate patches verify the fit. This lets it recognize a narrow pale extrusion and distinguish suspected material from a known marking or the observed front seam. The evidence records the camera coordinates and fit error. The surveyed two-frame inspection determines when the full printable surface is clear.
+
 ## Run locally
 
 Python 3.11 or newer is required. From the project directory:
