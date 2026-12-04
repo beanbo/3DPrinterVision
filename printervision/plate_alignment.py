@@ -10,7 +10,7 @@ from PIL import Image, ImageFilter
 
 from .clearance import _interpolate, _sensor_levels
 from .geometry import BedView, _clusters
-from .photo import _interior
+from .photo import _interior, _match_chamber, _outside_chamber
 from .print_material import _half, _texture_detail
 
 
@@ -153,6 +153,93 @@ def align_plate(reference, registration, current_detail):
     initial = np.array(((1., 0., 0.), (0., stretch, reference.back*(1-stretch)+back), (0., 0., 1.)))
     forward = correction @ initial
     return PlateAlignment(forward, np.linalg.inv(forward), measured, error, checks)
+
+
+def _retains_sheet_grain(part, left, top, detail, expected):
+    # A cast shadow can have sharp boundaries on two sides while the exact
+    # same grains remain in its interior. Exclude its edge before comparing.
+    padded = Image.fromarray(np.pad(part, 4).astype(np.uint8))
+    for window in (9, 5):
+        ys, xs = np.nonzero(np.asarray(padded.filter(ImageFilter.MinFilter(window)))[4:-4, 4:-4])
+        if len(xs) >= 24:
+            break
+    if len(xs) < 24:
+        return False
+    ys, xs = ys+top, xs+left
+    current = detail[ys, xs]
+    current = current-current.mean()
+    if current.std() < 0.8:
+        return False
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            bare = expected[(ys+dy).clip(0, 179), (xs+dx).clip(0, 319)]
+            bare = bare-bare.mean()
+            if bare.std() >= 1.8 and current @ bare >= 0.78*np.linalg.norm(current)*np.linalg.norm(bare):
+                return True
+    return False
+
+
+def parked_material(frame, reference, alignment, measured, initial, image_size, basis, detail):
+    """Recheck a coarse foreground against the empty exposure at its measured pose."""
+    chamber = _match_chamber(frame, reference)
+    if chamber is None or chamber.side_error > 12:
+        return None
+    outside = _outside_chamber(frame, [chamber])
+    camera = alignment.camera_view(measured, frame, image_size, {"basis": basis})
+    visible = camera.surface_mask((320, 180)) & ~outside
+    foreground = camera.foreground & visible
+    bare = camera.exposed & visible
+    if bare.sum() < 80:
+        return None
+    expected = np.asarray(Image.fromarray(reference.frame.tone).transform(
+        (320, 180), Image.Transform.AFFINE, alignment.inverse[:2].ravel(), Image.Resampling.BILINEAR))
+    grain = _texture_detail(_half(reference.native_levels[:, :, 0])).astype(np.float32)
+    expected_grain = np.asarray(Image.fromarray(grain).transform(
+        (320, 180), Image.Transform.AFFINE, alignment.inverse[:2].ravel(), Image.Resampling.BILINEAR))
+    boxes = []
+    selected = 0
+    for mass, (x, y, right, bottom) in _clusters(foreground, minimum=36):
+        area = np.s_[y:bottom, x:right]
+        part = foreground[area]
+        if (min(right-x, bottom-y) < 4 or mass < 0.23*part.size or
+                not alignment.near((x+right)/2, (y+bottom)/2)):
+            continue
+        # Both the original and the independently rectified comparison must
+        # locate material here. A clipped side alone cannot support a decision.
+        if np.count_nonzero(part & initial.foreground[area]) < 0.62*mass:
+            continue
+        ys, xs = np.nonzero(part)
+        ys, xs = ys+y, xs+x
+        ring = np.s_[max(0, y-5):bottom+5, max(0, x-6):right+6]
+        exposed = bare[ring]
+        if exposed.sum() < max(24, 0.16*mass):
+            continue
+        shift = np.median((frame.tone[ring]-expected[ring])[exposed])
+        delta = frame.tone[ys, xs]-expected[ys, xs]-shift
+        contrast = np.median(delta)
+        if abs(contrast) < 23 or np.mean(np.sign(contrast)*delta >= 15) < 0.75:
+            continue
+        sides = (np.s_[max(0, y-5):y, max(0, x-3):right+3], np.s_[bottom:bottom+5, max(0, x-3):right+3],
+                 np.s_[y:bottom, max(0, x-6):x], np.s_[y:bottom, right:right+6])
+        level = np.median(frame.tone[ys, xs])
+        supported = 0
+        for side in sides:
+            available = bare[side]
+            if available.sum() >= max(10, 0.35*available.size):
+                difference = level - np.median(frame.tone[side][available])
+                supported += int(np.sign(contrast)*difference >= 15)
+        if supported >= 2 and not _retains_sheet_grain(part, x, y, detail, expected_grain):
+            boxes.append([round(v * image_size[i % 2]/(180 if i % 2 else 320))
+                          for i, v in enumerate((x, y, right, bottom))])
+            selected += mass
+        if len(boxes) == 4:
+            break
+    if not boxes:
+        return None
+    camera.evidence.update(signal="registered material", regions=boxes, material_pixels=selected)
+    return {"status": "candidate", "score": round(selected / camera.evidence["surface_pixels"], 5),
+            "reason": "The material differs from the aligned empty sheet and exposed plate on two visible sides",
+            "evidence": camera.evidence}, camera
 
 
 def _observed_front(reference, aligned_tone):

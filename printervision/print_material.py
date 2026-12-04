@@ -12,11 +12,8 @@ from PIL import Image, ImageFilter
 
 from .clearance import _sensor_levels
 from .geometry import BedView, _clusters
+from .matte_surface import half_resolution as _half, surface_texture
 from .photo import _interior
-
-
-def _half(values):
-    return values.reshape(180, 2, 320, 2, *values.shape[2:]).mean(axis=(1, 3))
 
 
 def _reference_rows(view, reference, height):
@@ -209,17 +206,8 @@ def _printed_colour(levels, surface, empty_colour, markings):
 def _shaded_faces(image, surface, exposed, empty_tone, markings):
     # Textured PEI retains fine grain through a shadow. A printed matte face has
     # a smooth interior and an adjoining reflective edge absent on the bare plate.
-    rgb = np.asarray(image, dtype=np.int16)
-    blurred = np.asarray(image.filter(ImageFilter.GaussianBlur(1.6)), dtype=np.int16)
-    raw_tone = (rgb[:, :, 0] + 2*rgb[:, :, 1] + rgb[:, :, 2]) / 4
-    blurred_tone = (blurred[:, :, 0] + 2*blurred[:, :, 1] + blurred[:, :, 2]) / 4
-    colour = blurred[:, :, [0, 2]] - blurred[:, :, 1, None]
-    colour_detail = abs(rgb[:, :, [0, 2]] - rgb[:, :, 1, None] - colour).max(axis=2)
-    residual = np.clip(abs(raw_tone - blurred_tone) + 0.32*colour_detail, 0, 255).astype(np.uint8)
-    grain = _half(np.asarray(Image.fromarray(residual).filter(ImageFilter.BoxBlur(3))))
-    tone = _half(blurred_tone)
-    grain /= np.maximum(18, _half(np.asarray(image.convert("L").filter(ImageFilter.BoxBlur(3)))))
-    neutral = abs(_half(colour)).max(axis=2) < 18
+    tone, colour, grain = surface_texture(image)
+    neutral = abs(colour).max(axis=2) < 18
     inner = _interior(surface, 3)
     textured = surface & (grain > 0.095) & (tone > 29)
     found = []

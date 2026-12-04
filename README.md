@@ -22,6 +22,8 @@ During an illuminated print, occupancy can localize a narrow coloured extrusion 
 
 On a partial view, the camera can refine the position of a measured sheet using its visible texture in two dimensions. Separate patches verify the fit. This lets it recognize a narrow pale extrusion and distinguish suspected material from a known marking or the observed front seam. The evidence records the camera coordinates and fit error. The surveyed two-frame inspection determines when the full printable surface is clear.
 
+A part cut off by the frame can still be located when two visible sides contrast with nearby bare plate and the same patch differs from the aligned empty exposure. A shadow that preserves the sheet grain is discounted in this check. For a broad matte part that hides most of the sheet, the detector follows both boundaries through several rows and compares the loss of grain with empty calibration images. These observations can report visible material on a partial view.
+
 ## Run locally
 
 Python 3.11 or newer is required. From the project directory:

@@ -13,8 +13,9 @@ from .clearance import (
     InspectionSample, _sensor_levels, aligned_inspection_image, check_native_surface, inspection_sample, native_confirmation,
 )
 from .geometry import BedView, _clusters
-from .photo import _interior, fine_reference, review_material
-from .plate_alignment import align_plate, explains_foreground, explains_trace, pale_regions
+from .matte_surface import reference_grain
+from .photo import _interior, fine_reference, review_broad_surface, review_material
+from .plate_alignment import align_plate, explains_foreground, explains_trace, pale_regions, parked_material
 from .print_material import _half, _native_image, _texture_detail, explained_regions, plausible_coating_grain, visible_print_material
 from .telemetry import active_print, coordinates, fresh, idle
 
@@ -53,6 +54,7 @@ class Reference:
     fine_ridge: np.ndarray
     inspection_samples: tuple[InspectionSample, ...]
     native_levels: np.ndarray
+    surface_grain: np.ndarray
 
 
 def _frame(image: Image.Image) -> Frame:
@@ -101,7 +103,9 @@ def _reference(path: Path, item: dict) -> Reference:
         points = [(round(x * SIZE[0] / width), round(y * SIZE[1] / height)) for x, y in item["polygon"]]
         frame = _frame(image)
         ink, ridge = fine_reference(image)
-        native_levels = _sensor_levels(image.convert("RGB").resize((640, 360), Image.Resampling.BILINEAR))
+        native = _native_image(image)
+        native_levels = _sensor_levels(native)
+        grain = reference_grain(native)
         inspection_samples = [inspection_sample(image)] if full_bed else []
     mask = Image.new("L", SIZE)
     ImageDraw.Draw(mask).polygon(points, fill=255)
@@ -147,7 +151,7 @@ def _reference(path: Path, item: dict) -> Reference:
     return Reference(item["file"], frame, rows, mask, markings, rows[sampled], cols[sampled],
                      rim_y, rim_x, _profiles(frame.tone, rim_y, rim_x), np.asarray(points),
                      int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra),
-                     ink, ridge, tuple(inspection_samples), native_levels)
+                     ink, ridge, tuple(inspection_samples), native_levels, grain)
 
 
 def _project(rows: np.ndarray, reference: Reference, back: int, front: int) -> np.ndarray:
@@ -447,11 +451,17 @@ class BedModel:
             measured = visible_print_material(image, view, reference, frame)
             if measured is not None:
                 return measured
+            if result["status"] == "unavailable":
+                broad = review_broad_surface(frame, image, self.references+self.photo_surfaces, "illuminated active camera")
+                if broad is not None:
+                    return broad, None
         elif view is None and result["status"] == "unavailable":
             # At some heights the model covers the plate landmarks. Independent
             # cabinet landmarks can still put a bright or coloured part in the frame.
             observed, _ = self._review_chamber(frame, image, result, None, "illuminated active camera", None, supplemental)
             if observed["status"] == "candidate":
+                if observed["evidence"].get("signal") == "matte surface":
+                    return observed, None
                 sx, sy = SIZE[0] / image.width, SIZE[1] / image.height
                 for x, y, right, bottom in observed["evidence"]["regions"]:
                     area = np.s_[round(y*sy):round(bottom*sy), round(x*sx):round(right*sx)]
@@ -465,7 +475,10 @@ class BedModel:
         evidence = result.get("evidence", {})
         trace = evidence.get("signal") == "filament trace" and not evidence.get("confirmed_by_previous_pigment")
         matte = evidence.get("signal") == "local print material" and bool(evidence.get("matte_boxes"))
-        if ((view is None and not trace) or image.width < 480 or (view and view.evidence.get("full_bed")) or
+        recheck = (result["status"] == "unavailable" and initial_view is not None
+                   and initial_view.evidence.get("signal") in ("brightness", "pigment")
+                   and not initial_view.evidence.get("full_bed"))
+        if ((view is None and not (trace or recheck)) or image.width < 480 or (view and view.evidence.get("full_bed")) or
                 result["status"] not in ("candidate", "unavailable")):
             return result, view
         boxes = evidence.get("regions", [])
@@ -509,6 +522,10 @@ class BedModel:
             optical, measured = self._compare(rectified, rectified_image.size, reference, (fit[0], 0, 0, fit[3]))
             if measured is None:
                 continue
+            if recheck and optical["status"] == "candidate":
+                observed = parked_material(frame, reference, alignment, measured, initial_view, image.size, basis, detail)
+                if observed is not None:
+                    return observed
             patches = pale_regions(rectified_image, reference, measured, alignment)
             if patches:
                 material = measured.foreground.copy()

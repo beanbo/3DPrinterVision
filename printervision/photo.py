@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from .geometry import BedView, _clusters
+from .matte_surface import broad_matte_region
 
 if TYPE_CHECKING:
     from .occupancy import Frame, Reference
@@ -436,6 +437,22 @@ def _fine_trace(image, matches, view, visible, *, previous_material: BedView | N
     return _pale_strand(pale, ridge)
 
 
+def review_broad_surface(frame, image, references, basis):
+    # A broad part covers some of the lower side landmarks. Use the fixed
+    # cabinet to select empty sheets before measuring the surface itself.
+    matches = [match for ref in references if ref.inspection_pose is None
+               and (match := _match_chamber(frame, ref, cabinet=True)) is not None]
+    result = broad_matte_region(image, matches)
+    if result is None:
+        return None
+    count, bounds, bands, references_used = result
+    box = [round(v * (image.height/180 if i % 2 else image.width/320)) for i, v in enumerate(bounds)]
+    return {"status": "candidate", "score": round(count / (320*180), 5),
+            "reason": "The matte surface interrupts the measured plate grain along two visible boundaries",
+            "evidence": {"basis": basis, "signal": "matte surface", "regions": [box],
+                         "supported_bands": bands, "material_pixels": count, "matching_empty_poses": references_used}}
+
+
 def review_material(frame: Frame, image: Image.Image, references: list[Reference],
                     initial: dict, view: BedView | None, basis: str, previous_stationary: BedView | None = None) -> dict:
     if len(references) < 2 or np.ptp([r.back for r in references]) < 8:
@@ -452,6 +469,9 @@ def review_material(frame: Frame, image: Image.Image, references: list[Reference
     same_chamber = any(m.reference.name == original_reference for m in matches)
     registered = view if same_chamber and good_rim else None
     if not registered and (len(matches) < 2 or np.ptp([m.reference.back for m in matches]) < 8):
+        broad = review_broad_surface(frame, image, references, basis)
+        if broad is not None:
+            return broad
         if initial["status"] == "candidate" and not same_chamber:
             return {"status": "unavailable", "score": None, "reason": "The fixed camera landmarks cannot be verified"}
         return initial
@@ -509,6 +529,9 @@ def review_material(frame: Frame, image: Image.Image, references: list[Reference
                 registered, continued = None, True
         fine = region is not None
     if region is None:
+        broad = review_broad_surface(frame, image, references, basis)
+        if broad is not None:
+            return broad
         if initial["status"] == "candidate":
             reason = ("An obstruction crosses the visible foreground" if same_chamber and blocked >= 0.05 * possible.sum()
                       else "The foreground lacks support in the matching chamber views")
