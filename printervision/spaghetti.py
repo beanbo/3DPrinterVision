@@ -215,7 +215,7 @@ def _score(tone: np.ndarray, roi: np.ndarray, *, strand_background: np.ndarray |
     return round(best, 4), evidence
 
 
-def review_spaghetti_photo(image: Image.Image, occupancy: dict) -> dict:
+def review_spaghetti_photo(image: Image.Image, occupancy: dict, view: BedView | None = None) -> dict:
     """Localize a visual candidate in a completion photo without assuming a print state."""
     geometry = occupancy.get("evidence", {})
     polygon, regions = geometry.get("polygon"), geometry.get("regions")
@@ -227,14 +227,24 @@ def review_spaghetti_photo(image: Image.Image, occupancy: dict) -> dict:
     features = _masked_features(image, polygon_mask(polygon, image.size, _SIZE))
     if features is None:
         return {**inconclusive, "reason": "Insufficient visible plate contrast in the completion photo"}
-    tone, roi = features
-    distance = _background_distance(image, tone, roi, regions)
-    if distance is None:
-        return {**inconclusive, "reason": "Too little exposed bed to distinguish loose strands from a surface pattern"}
-    score, detail = _score(tone, roi, strand_background=distance)
+    if view is not None:
+        if view.evidence["reference"] != geometry.get("reference") or view.size != image.size:
+            return {**inconclusive, "reason": "The material mask belongs to a different registered view"}
+        scored = _registered_score(image, features, view)
+        if scored is None:
+            return {**inconclusive, "reason": "Too little visible foreground or exposed plate in the photo"}
+        score, detail = scored
+    else:
+        tone, roi = features
+        distance = _background_distance(image, tone, roi, regions)
+        if distance is None:
+            return {**inconclusive, "reason": "Too little exposed bed to distinguish loose strands from a surface pattern"}
+        score, detail = _score(tone, roi, strand_background=distance)
     evidence.update(detail, reference=geometry.get("reference"))
     if not evidence["inspected_windows"]:
         return {**inconclusive, "reason": "No sufficiently large registered area in the completion photo"}
+    if evidence.get("foreground_coverage", 1) < 0.8:
+        return {**inconclusive, "reason": "Too little of the visible foreground is inside the search windows"}
     if score >= _CANDIDATE:
         x0, y0, x1, y1 = evidence["support_region"]
         evidence["region_px"] = [round(x0 / sx), round(y0 / sy), round(x1 / sx), round(y1 / sy)]
@@ -244,13 +254,8 @@ def review_spaghetti_photo(image: Image.Image, occupancy: dict) -> dict:
             "reason": "No loose-strand pattern in the inspected portion of the completion photo"}
 
 
-def _live_score(image: Image.Image, z: float, view: BedView | None,
-                near: tuple[int, int] | None = None) -> tuple[float, dict] | None:
-    features = _features(image, z, view)
-    if features is None:
-        return None
-    if view is None:
-        return _score(*features)
+def _registered_score(image: Image.Image, features, view: BedView,
+                      near: tuple[int, int] | None = None) -> tuple[float, dict] | None:
     tone, roi = features
     material = view.material_mask(_SIZE)
     if np.count_nonzero(material & roi) < 12:
@@ -259,6 +264,14 @@ def _live_score(image: Image.Image, z: float, view: BedView | None,
     if distance is None:
         return None
     return _score(tone, roi, strand_background=distance, material=material, near=near)
+
+
+def _live_score(image: Image.Image, z: float, view: BedView | None,
+                near: tuple[int, int] | None = None) -> tuple[float, dict] | None:
+    features = _features(image, z, view)
+    if features is None:
+        return None
+    return _registered_score(image, features, view, near) if view is not None else _score(*features)
 
 
 def detect_spaghetti(

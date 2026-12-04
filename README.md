@@ -54,7 +54,9 @@ Create `local/calibration/refs.json` and place the corresponding images in that 
 
 Use a visually verified empty reference for each relevant sheet and pose, including the lowered parking position. The polygon follows the visible printable surface in reference-image pixels. Optional `z_range` gives the expected Z interval in millimetres. Telemetry and optical alignment can differ while the bed moves. A strong visual match can still locate visible material during that transition.
 
-A journal photo can lack synchronized height data. If the ordinary comparison abstains, matching the rim and the stationary chamber can identify a parked view. A connected patch of filament colour in that view can then provide evidence of occupancy. The observation records the optical pose source.
+A journal photo can lack synchronized height data. The detector compares fixed chamber landmarks and lower side panels across empty camera views. It can localize a tall part even when the plate outline is hidden. In a comparable view it also checks narrow ridges against the original empty camera image to identify a filament strand. This material check also runs during illuminated idle observations. Clearance requires the surveyed full-view sequence below.
+
+An optional `photo-surfaces.json` in the calibration directory uses the same `file` and `polygon` fields as `refs.json`. Use original camera frames showing the visible bare surface of each installed sheet. These appearance samples help distinguish patterned coatings and plate markings from printed parts. On a journal photo the spaghetti detector uses the measured material mask when a plate outline is available.
 
 Set `full_bed` to `true` only for an unobstructed pose whose polygon covers the entire printable footprint, including its corners, inside the frame. Partial and legacy references (the default) can identify a part anywhere they see it. An apparently empty partial view produces `unavailable`. The logged `polygon` and `regions` are in input-image pixels. They show the projected surface and the evidence for the decision.
 

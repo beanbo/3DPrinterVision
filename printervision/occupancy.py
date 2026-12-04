@@ -9,12 +9,18 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-from .geometry import BedView
+from .geometry import BedView, _clusters
+from .photo import fine_reference, review_material
 from .telemetry import coordinates, fresh
 
 
 SIZE = (320, 180)
 PROFILE = np.arange(-4, 5)
+
+
+def _idle(printer: dict) -> bool:
+    return printer.get("status_name") == "Idle" and not any(
+        printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
 
 
 @dataclass(frozen=True)
@@ -43,6 +49,8 @@ class Reference:
     full_bed: bool
     inspection_pose: tuple[float, float, float] | None
     empty_chroma: tuple[np.ndarray, ...]
+    fine_ink: np.ndarray
+    fine_ridge: np.ndarray
 
 
 def _frame(image: Image.Image) -> Frame:
@@ -87,6 +95,7 @@ def _reference(path: Path, item: dict) -> Reference:
         width, height = image.size
         points = [(round(x * SIZE[0] / width), round(y * SIZE[1] / height)) for x, y in item["polygon"]]
         frame = _frame(image)
+        ink, ridge = fine_reference(image)
     mask = Image.new("L", SIZE)
     ImageDraw.Draw(mask).polygon(points, fill=255)
     rows, cols = np.nonzero(np.asarray(mask))
@@ -132,7 +141,7 @@ def _reference(path: Path, item: dict) -> Reference:
         extra.append(sample.chroma)
     return Reference(item["file"], frame, rows, mask, markings, rows[sampled], cols[sampled],
                      rim_y, rim_x, _profiles(frame.tone, rim_y, rim_x), np.asarray(points),
-                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra))
+                     int(rows.min()), max(1, int(np.ptp(rows))), limits, full_bed, pose, tuple(extra), ink, ridge)
 
 
 def _project(rows: np.ndarray, reference: Reference, back: int, front: int) -> np.ndarray:
@@ -172,34 +181,6 @@ def _align(frame: Frame, reference: Reference) -> tuple[float, int, int, float]:
             if cost < best[0]:
                 best = (cost, back, front, support)
     return best
-
-
-def _clusters(mask: np.ndarray, *, opening: bool = True, minimum: int = 12) -> list[tuple[int, tuple[int, int, int, int]]]:
-    # This opening removes isolated JPEG noise while keeping narrow printed strips.
-    grid = mask.astype(np.uint8)
-    if opening:
-        filtered = Image.fromarray(grid).filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-        grid = np.asarray(filtered).copy()
-    height, width = grid.shape
-    components = []
-    for sy, sx in zip(*np.nonzero(grid)):
-        if not grid[sy, sx]:
-            continue
-        sy, sx = int(sy), int(sx)
-        pending = [(sy, sx)]
-        grid[sy, sx] = 0
-        count, x0, y0, x1, y1 = 0, sx, sy, sx, sy
-        while pending:
-            y, x = pending.pop()
-            count += 1
-            x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
-            for yy, xx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                if 0 <= yy < height and 0 <= xx < width and grid[yy, xx]:
-                    grid[yy, xx] = 0
-                    pending.append((yy, xx))
-        if count >= minimum:
-            components.append((count, (x0, y0, x1 + 1, y1 + 1)))
-    return sorted(components, reverse=True)
 
 
 def _reject_pei_speckles(pigment, chroma_error, luma_delta, actual_colors, bias, reference, rows, cols):
@@ -255,6 +236,12 @@ class BedModel:
         self.references = [_reference(self.calibration_dir, item) for item in items]
         if not self.references:
             raise ValueError("No verified empty plate references")
+        surfaces = self.calibration_dir / "photo-surfaces.json"
+        self.photo_surfaces = []
+        if surfaces.exists():
+            for item in json.loads(surfaces.read_text(encoding="utf-8-sig")):
+                # Surface samples describe appearance in a still and carry no clearance authority.
+                self.photo_surfaces.append(_reference(self.calibration_dir, {"file": item["file"], "polygon": item["polygon"]}))
         # Defaults are fixed for the trial. Predicted labels never retrain the reference model.
         self.threshold = 0.020
         settings = self.calibration_dir / "model.json"
@@ -394,17 +381,46 @@ class BedModel:
         return {**result, "reason": "Waiting for a second comparable full-bed view"}, view
 
     def predict(self, image: Image.Image, printer: dict | None = None, previous_empty: dict | None = None) -> dict:
-        return self.inspect(image, printer, previous_empty)[0]
+        return self.inspect(image, printer, previous_empty, photo=printer is None)[0]
 
     def inspect(self, image: Image.Image, printer: dict | None = None,
-                previous_empty: dict | None = None) -> tuple[dict, BedView | None]:
+                previous_empty: dict | None = None, *, photo: bool = False) -> tuple[dict, BedView | None]:
         if abs(image.width / image.height - 16 / 9) > 0.05:
             return {"status": "unavailable", "score": None, "reason": "Unexpected camera aspect ratio"}, None
         frame = _frame(image)
         low, high = np.quantile(frame.tone[78:174, 12:307], (0.10, 0.95))
         if high < 28 or (high < 70 and high - low < 12):
             return {"status": "unavailable", "score": None, "reason": "Insufficient light or visible bed contrast"}, None
-        printer = printer or {}
+        result, view = self._inspect_frame(frame, image.size, printer or {}, previous_empty)
+        still = photo and printer is None
+        parked = (printer and fresh(printer) and _idle(printer) and printer.get("light") == 1
+                  and not (view and view.evidence.get("empty_surface")))
+        if still or parked:
+            return self._review_stationary(frame, image, result, view,
+                                           "single completion photo" if still else "illuminated idle camera")
+        return result, view
+
+    def _review_stationary(self, frame, image, result, view, basis):
+        supplemental = None
+        initial_fit = result.get("evidence", {}).get("fit")
+        limit = min(16, initial_fit if initial_fit is not None else 16) + 2
+        for ref in self.photo_surfaces:
+            fit = _align(frame, ref)
+            if fit[0] <= limit and fit[3] >= 0.7 and (supplemental is None or fit[0] < supplemental[0][0]):
+                supplemental = fit, ref
+        if supplemental is not None:
+            fit, ref = supplemental
+            observed, surface_view = self._compare(frame, image.size, ref, fit)
+            if surface_view is not None:
+                result, view = observed, surface_view
+        reviewed = review_material(frame, image, self.references + self.photo_surfaces, result, view, basis)
+        evidence = reviewed.get("evidence", {})
+        if view and evidence.get("reference") == view.evidence["reference"] and evidence.get("polygon"):
+            return reviewed, view
+        return reviewed, None
+
+    def _inspect_frame(self, frame: Frame, size: tuple[int, int], printer: dict,
+                       previous_empty: dict | None) -> tuple[dict, BedView | None]:
         is_fresh = fresh(printer)
         head = printer.get("head") if isinstance(printer.get("head"), dict) else {}
         pose = coordinates(printer)
@@ -415,10 +431,10 @@ class BedModel:
         view = None
         if match is not None:
             _, registration, reference, matches_z = match
-            result, view = self._compare(frame, image.size, reference, registration)
+            result, view = self._compare(frame, size, reference, registration)
         if result["status"] == "unavailable" and photo_match is not None:
             _, registration, photo_reference, _ = photo_match
-            colored, photo_view = self._compare(frame, image.size, photo_reference, registration)
+            colored, photo_view = self._compare(frame, size, photo_reference, registration)
             if colored["status"] == "candidate" and colored["evidence"].get("signal") == "pigment":
                 colored["evidence"]["pose_source"] = "rim and chamber appearance"
                 return colored, photo_view
@@ -427,9 +443,7 @@ class BedModel:
         evidence = result.get("evidence", {})
         if not evidence.get("empty_surface"):
             return result, view
-        idle = printer.get("status_name") == "Idle" and not any(
-            printer.get(key) in ("printing", "paused") for key in ("state", "native_state"))
-        if not matches_z or not is_fresh or not idle or printer.get("light") != 1 or pose is None:
+        if not matches_z or not is_fresh or not _idle(printer) or printer.get("light") != 1 or pose is None:
             return {**result, "reason": "A fresh illuminated idle pose is required to confirm an empty bed"}, view
         evidence.update(empty_view=True, pose=pose, job=printer.get("uuid") or printer.get("filename"))
         if (previous_empty and previous_empty.get("empty_view") and previous_empty["reference"] == reference.name

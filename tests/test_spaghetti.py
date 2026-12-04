@@ -107,6 +107,18 @@ class SpaghettiTests(unittest.TestCase):
         self.assertTrue(190 <= (x0 + x1) / 2 <= 407 and 174 <= (y0 + y1) / 2 <= 275)
         self.assertEqual(detect_spaghetti(image, None, None, None)["status"], "unavailable")
 
+    def test_known_sheet_texture_outside_measured_material_does_not_trigger_a_photo_alert(self):
+        image = _tangle()
+        material = np.zeros((180, 320), bool)
+        material[125:141, 65:82] = True
+        view = BedView(image.size, self.photo_occupancy["evidence"], material, material,
+                       np.zeros((*material.shape, 2)), ~material)
+        decision = review_spaghetti_photo(image, self.photo_occupancy, view)
+        self.assertEqual(decision["status"], "clear", decision)
+        self.assertEqual(decision["evidence"]["view_source"], "registered plate")
+        incorrect = {"status": "candidate", "evidence": {**self.photo_occupancy["evidence"], "reference": "other.png"}}
+        self.assertEqual(review_spaghetti_photo(image, incorrect, view)["status"], "unavailable")
+
     def test_ridges_on_a_solid_part_do_not_imply_loose_strands(self):
         image = _tangle().convert("RGB")
         # Preserve the irregular relief, while removing the exposed bed between its ridges.

@@ -107,11 +107,11 @@ class Analyzer:
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}
 
-    def _occupancy(self, image, printer, previous: BedView | None) -> tuple[dict, BedView | None]:
+    def _occupancy(self, image, printer, previous: BedView | None, *, photo: bool = False) -> tuple[dict, BedView | None]:
         if self.bed is None:
             return unavailable("No empty-bed calibration"), None
         try:
-            result, view = self.bed.inspect(image, printer, previous.evidence if previous else None)
+            result, view = self.bed.inspect(image, printer, previous.evidence if previous else None, photo=photo)
             return self._checked(result), view
         except Exception as error:
             return {**unavailable("Detector error"), "error": f"{type(error).__name__}: {error}"}, None
@@ -160,8 +160,8 @@ class Analyzer:
         if image is None:
             results = {name: unavailable(error or "No frame was captured") for name in DETECTORS}
         elif completion_photo:
-            occupancy = self._run(self.bed.predict, image) if self.bed else unavailable("No empty-bed calibration")
-            results = {"occupancy": occupancy, "spaghetti": self._run(review_spaghetti_photo, image, occupancy),
+            occupancy, view = self._occupancy(image, None, None, photo=True)
+            results = {"occupancy": occupancy, "spaghetti": self._run(review_spaghetti_photo, image, occupancy, view),
                        "detachment": unavailable("A completion photo has no comparable earlier pose")}
         else:
             occupancy, view = self._occupancy(image, printer, prior.bed_view if contiguous else None)
