@@ -162,6 +162,219 @@ def _exposed_footprints(previous_material, exposed_now, changed, bed):
             yield (int(x.min()), int(y.min()), int(x.max()) + 1, int(y.max()) + 1), returned, len(points)
 
 
+def _point_box(points: np.ndarray) -> tuple[int, int, int, int]:
+    y, x = points.T
+    return int(x.min()), int(y.min()), int(x.max()) + 1, int(y.max()) + 1
+
+
+def _texture_anchors(image, previous, shared_plate, shift):
+    """Verify a doubtful rim alignment on independently measured patches of bare PEI."""
+    def grain(frame):
+        mono = frame.convert("L").resize(SIZE, Image.Resampling.BOX)
+        return np.asarray(mono, dtype=np.float32) - np.asarray(mono.filter(ImageFilter.GaussianBlur(2)), dtype=np.float32)
+
+    before, after = grain(previous), grain(image)
+    dx, dy = shift
+    anchors = []
+    for top in range(8, SIZE[1] - 8, 24):
+        for left in range(6, SIZE[0] - 6, 40):
+            tile = shared_plate[top:min(top + 24, SIZE[1] - 8), left:min(left + 40, SIZE[0] - 6)]
+            y, x = np.nonzero(tile)
+            if len(y) < 120:
+                continue
+            y, x = y[::2] + top, x[::2] + left
+            target = after[y, x]
+            target = target - target.mean()
+            offsets = ((0, 0), (0, 2), (0, -2), (2, 0), (-2, 0))
+            samples = np.stack([before[y - dy + sy, x - dx + sx] for sx, sy in offsets])
+            samples -= samples.mean(axis=1, keepdims=True)
+            norms = np.linalg.norm(samples, axis=1) * np.linalg.norm(target)
+            if norms[0] < 8 * len(y):
+                continue
+            correlations = (samples @ target) / np.maximum(norms, 1)
+            if correlations[0] >= 0.60 and correlations[0] - correlations[1:].max() >= 0.16:
+                anchors.append((round(x.mean()), round(y.mean())))
+    if len(anchors) < 6:
+        return None
+    points = np.asarray(anchors)
+    if np.ptp(points[:, 0]) < 72 or np.ptp(points[:, 1]) < 26:
+        return None
+    return points
+
+
+def _bare_surround(old_bare, new_bare, residual, box) -> bool:
+    """Require measured, stationary plate beside the footprint on multiple sides."""
+    x0, y0, x1, y1 = box
+    margin = 12
+    left, right = max(0, x0 - margin), min(SIZE[0], x1 + margin)
+    top, bottom = max(0, y0 - margin), min(SIZE[1], y1 + margin)
+    sides = (np.s_[top:max(top, y0 - 2), left:right], np.s_[min(bottom, y1 + 2):bottom, left:right],
+             np.s_[y0:y1, left:max(left, x0 - 2)], np.s_[y0:y1, min(right, x1 + 2):right])
+    supports = 0
+    for side in sides:
+        known = old_bare[side]
+        stable = known & new_bare[side] & (residual[side] < 14)
+        if stable.sum() >= max(12, 0.30 * known.size, 0.65 * known.sum()):
+            supports += 1
+    return supports >= 3
+
+
+def _motion_explains_edge(points, prior_locations, aligned, new, residual, offset) -> bool:
+    """The actual edge pixels must agree better after the proposed rigid motion."""
+    oy, ox = prior_locations.T
+    valid = (oy >= 0) & (oy < SIZE[1]) & (ox >= 0) & (ox < SIZE[0])
+    if valid.sum() < 8:
+        return False
+    rows, cols = points[valid].T
+    moved = np.linalg.norm(new[rows, cols] - aligned[oy[valid], ox[valid]] - offset, axis=1)
+    stationary = float(np.median(residual[rows, cols]))
+    return stationary >= 14 and np.median(moved) < 0.62 * stationary
+
+
+def _orientation(points):
+    """Second and fourth angular moments give axes for elongated and square footprints."""
+    y, x = (points - points.mean(axis=0)).T
+    z = y + 1j * x
+    radius = abs(z)
+    for order, minimum in ((2, 0.43), (4, 0.13)):
+        moment = np.sum(z ** order) / np.sum(radius ** order)
+        if abs(moment) >= minimum:
+            return np.angle(moment) / order, order
+    return None
+
+
+def _rigid_match(source, target, target_id, labels, old_pigment, old_bare, new_bare,
+                 aligned, new, residual, offset):
+    origin, destination = source.mean(axis=0), target.mean(axis=0)
+    delta = np.rint(destination - origin).astype(int)
+    distance = np.linalg.norm(delta)
+    if distance > 90:
+        return None
+    y, x = source.T
+    yy, xx = target.T
+    left = labels[y, x] != target_id
+    arrived = ~old_pigment[yy, xx]
+    if min(left.sum(), arrived.sum()) < 8:
+        return None
+    # A translated contour can overlap its previous position almost entirely.
+    # Distinct axes or corners also give an independently measurable orientation.
+    angles = [0.0] if distance >= 3 else []
+    old_axis, new_axis = _orientation(source), _orientation(target)
+    period = None
+    if old_axis and new_axis and old_axis[1] == new_axis[1]:
+        period = math.tau / old_axis[1]
+        angle = (new_axis[0] - old_axis[0] + period / 2) % period - period / 2
+        if abs(angle) >= math.radians(9):
+            equivalent = [(angle + k * period + math.pi) % math.tau - math.pi for k in range(old_axis[1])]
+            angles.extend(sorted(equivalent, key=abs))
+    if not angles:
+        return None
+    bounds = _point_box(np.concatenate((source, target)))
+    source_min = source.min(axis=0)
+    source_mask = np.zeros(source.max(axis=0) - source_min + 1, dtype=bool)
+    source_mask[tuple((source - source_min).T)] = True
+    for angle in angles:
+        rotation = np.array(((math.cos(angle), -math.sin(angle)), (math.sin(angle), math.cos(angle))))
+        if angle:
+            forward = np.rint((source - origin) @ rotation.T + destination).astype(int)
+            prior_source = np.rint((source[left] - destination) @ rotation + origin).astype(int)
+            reverse = np.rint((target - destination) @ rotation + origin).astype(int)
+            prior_target = reverse[arrived]
+        else:
+            forward = source + delta
+            prior_source, prior_target = source[left] - delta, target[arrived] - delta
+        ty, tx = forward.T
+        valid = (ty >= 0) & (ty < SIZE[1]) & (tx >= 0) & (tx < SIZE[0])
+        hits = np.count_nonzero(labels[ty[valid], tx[valid]] == target_id)
+        total = len(source) + len(target)
+        score = 2 * hits / total
+        if angle:
+            # Compare both directions. Rounding a rotated pixel grid is not one-to-one.
+            inner = reverse - source_min
+            valid = ((inner >= 0) & (inner < source_mask.shape)).all(axis=1)
+            reverse_hits = np.count_nonzero(source_mask[tuple(inner[valid].T)])
+            score = min(hits / len(source), reverse_hits / len(target))
+        if score < 0.86 or score - 2 * np.count_nonzero(~left) / total < 0.06:
+            continue
+        if not (_motion_explains_edge(source[left], prior_source, aligned, new, residual, offset)
+                and _motion_explains_edge(target[arrived], prior_target, aligned, new, residual, offset)):
+            continue
+        old_edge = np.count_nonzero(new_bare[y[left], x[left]])
+        new_edge = np.count_nonzero(old_bare[yy[arrived], xx[arrived]])
+        confirmed = (old_edge >= max(2, 0.05 * left.sum()) and new_edge >= max(2, 0.05 * arrived.sum())
+                     and _bare_surround(old_bare, new_bare, residual, bounds))
+        return confirmed, score, delta, angle, period
+    return None
+
+
+def _compare_pigment(aligned, new, old_pigment, new_pigment, old_bare, new_bare, old_material,
+                     new_material, residual, offset, pixels, geometry, candidate):
+    """Track measured coloured silhouettes relative to the surrounding bare plate."""
+    sources = _components(old_pigment)
+    if not sources:
+        return None
+    destinations = _components(new_pigment)
+    labels = np.zeros(old_pigment.shape, dtype=np.int32)
+    for i, points in enumerate(destinations, 1):
+        labels[tuple(points.T)] = i
+
+    color_error = np.linalg.norm(new[:, :, 1:] - aligned[:, :, 1:] - offset[1:], axis=-1)
+    retained = new_pigment & (color_error <= 17)
+    all_retained = True
+    unseen = None
+    for source in sources:
+        y, x = source.T
+        count = len(source)
+        retention = float(np.mean(retained[y, x]))
+        if retention >= 0.90 and np.count_nonzero(new_bare[y, x]) < 0.04 * count:
+            continue
+        all_retained = False
+        box = _point_box(source)
+        if retention < 0.40:
+            unseen = box
+        source_color = np.median(aligned[y, x, 1:], axis=0) + offset[1:]
+        for i, destination in enumerate(destinations, 1):
+            if not 0.78 * count <= len(destination) <= 1.28 * count:
+                continue
+            yy, xx = destination.T
+            if np.linalg.norm(source_color - np.median(new[yy, xx, 1:], axis=0)) > 14:
+                continue
+            match = _rigid_match(source, destination, i, labels, old_pigment, old_bare, new_bare,
+                                 aligned, new, residual, offset)
+            if match is None:
+                continue
+            unseen = box
+            confirmed, score, (dy, dx), angle, period = match
+            if confirmed:
+                rotation = {"rotation_degrees": round(math.degrees(angle), 1)}
+                if angle:
+                    rotation["contour_symmetry_degrees"] = round(math.degrees(period))
+                return candidate("A coloured footprint moved relative to the surrounding plate", score, box,
+                                 to_box=pixels(_point_box(destination)), footprint_shift_px=pixels((dx, dy)),
+                                 **rotation)
+        # A near-total colour loss alone can also be an occlusion. Require exposed plate
+        # across the original footprint and stable background around it before flagging it.
+        released = int(np.count_nonzero(new_bare[y, x] & (residual[y, x] > 16)))
+        if (retention < 0.10 and released >= max(35, 0.58 * count)
+                and _bare_surround(old_bare, new_bare, residual, box)):
+            return candidate("A coloured footprint disappeared against the measured bare plate",
+                             released / count, box, returned_pixels=released, previous_pixels=count)
+    if unseen:
+        return _result("unavailable", "The earlier coloured footprint cannot be verified in the later view",
+                       from_box=pixels(unseen), **geometry)
+    if all_retained:
+        # A surviving coloured part cannot vouch for a separate, obscured neutral part.
+        supported = (old_pigment & retained) | (new_material & (residual <= 16))
+        for region in _components(old_material):
+            if np.mean(supported[tuple(region.T)]) < 0.85:
+                return None
+        if _components(old_material & ~supported):
+            return None
+        return _result("clear", "Earlier visible footprints persist at their registered plate positions", 0.0,
+                       checked_coloured_footprints=len(sources), **geometry)
+    return None
+
+
 def detect_detachment(image: Image.Image, previous: Image.Image | None, printer: dict | None,
                       previous_printer: dict | None, bed_views: tuple[BedView | None, BedView | None] | None = None) -> dict:
     """Require a stable view and look for loss of an existing foreground silhouette."""
@@ -210,13 +423,18 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
         return _result("unavailable", "The carriage view cannot be compared")
     band = abs(band - np.median(upper))
     optical_change = float(np.mean(band[8:67, 12:307][head_area[8:67, 12:307]] > 24))
+    carriage_reason = None
     if optical_change > 0.29:
-        return _result("unavailable", "The optical toolhead view changed")
-    if xy > 40 and optical_change > 0.10:
-        return _result("unavailable", "Different head poses lack optical agreement", xy_mm=round(xy, 2))
+        carriage_reason = "The optical toolhead view changed"
+    elif xy > 40 and optical_change > 0.10:
+        carriage_reason = "Different head poses lack optical agreement"
+    if carriage_reason and bed_views is None:
+        return _result("unavailable", carriage_reason, xy_mm=round(xy, 2))
 
     aligned, shift, cost = _align(old, new, bed)
-    if cost > 14:
+    check_texture = cost > 14
+    if check_texture and (not math.isfinite(cost) or bed_views is None
+                          or old_view.evidence.get("reference") != current_view.evidence.get("reference")):
         return _result("unavailable", "The bed could not be aligned",
                        alignment_error=round(cost, 2) if math.isfinite(cost) else None)
     material = None
@@ -239,6 +457,13 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
             background = shared_background
         geometry = {"view_source": "registered plate", "compared_pixels": int(bed.sum()),
                     "earlier_foreground_coverage": round(float(visible_material) / total_material, 3)}
+    anchors = None
+    if check_texture:
+        if has_shared_background:
+            anchors = _texture_anchors(image, previous, shared_background, shift)
+        if anchors is None:
+            return _result("unavailable", "The bed could not be aligned", alignment_error=round(cost, 2))
+        geometry["texture_anchors"] = len(anchors)
     difference = new - aligned
     offset = np.median(difference[background], axis=0)
     if abs(offset[0]) > 30:
@@ -255,11 +480,53 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
         explained = (old_material & current_view.exposed) | (old_exposed & material[1])
         if np.count_nonzero(changed & explained) <= 0.5 * changed.sum():
             return _result("unavailable", "The widespread change does not match exposed plate")
-    lost, gained = _regions(aligned, new, bed, changed, material)
 
     def pixels(box: tuple) -> list[int]:
         return [round(v * (image.width / SIZE[0] if i % 2 == 0 else image.height / SIZE[1]))
                  for i, v in enumerate(box)]
+
+    contested = None
+    if material is not None and max(map(abs, shift)) >= 2:
+        # A change in the front rim can suggest a bed shift that never happened beside
+        # the object. Compare its original camera coordinates as a second alignment.
+        original_match = np.linalg.norm(new - old - offset, axis=-1) < 14
+        still_at_origin = old_view.material_mask(SIZE) & material[1] & original_match
+        returned = old_material & current_view.exposed & changed & bed
+        contested = returned, returned & np.roll(still_at_origin, (dy, dx), axis=(0, 1))
+
+    def candidate(reason, score, box, **evidence):
+        context = dict(from_box=pixels(box), alignment=list(shift), **geometry)
+        if contested is not None:
+            x0, y0, x1, y1 = box
+            area = np.s_[y0:y1, x0:x1]
+            if contested[1][area].sum() >= max(18, 0.75 * contested[0][area].sum()):
+                return _result("unavailable", "The local footprint disagrees with the plate alignment", **context)
+        if anchors is not None:
+            x0, y0, x1, y1 = box
+            local = ((anchors[:, 0] >= x0 - 40) & (anchors[:, 0] <= x1 + 40)
+                     & (anchors[:, 1] >= y0 - 24) & (anchors[:, 1] <= y1 + 24))
+            if local.sum() < 2:
+                return _result("unavailable", "Too few matching plate patches near the apparent motion", **context)
+        return _result("candidate", reason, round(score, 3), **context, **evidence)
+
+    pigment_check = None
+    if (has_shared_background and current_view.evidence.get("reference")
+            and old_view.evidence.get("reference") == current_view.evidence["reference"]):
+        old_pigment = np.roll(old_view.pigment, (dy, dx), axis=(0, 1))
+        pigment_check = _compare_pigment(
+            aligned, new, old_pigment & bed, current_view.pigment & bed, old_exposed & bed,
+            current_view.exposed & bed, old_material & bed, material[1] & bed, residual, offset,
+            pixels, {**geometry, "alignment": list(shift)}, candidate)
+        if pigment_check and pigment_check["status"] == "candidate":
+            return pigment_check
+    if check_texture:
+        return _result("unavailable", "Plate texture supports only a localized motion check in this view",
+                       alignment_error=round(cost, 2), **geometry)
+    if carriage_reason:
+        if pigment_check and not widespread:
+            return pigment_check
+        return _result("unavailable", carriage_reason, xy_mm=round(xy, 2))
+    lost, gained = _regions(aligned, new, bed, changed, material)
 
     def carriage_crossed(box: tuple) -> bool:
         # A local head pass can move its shadow while most of the upper frame stays still.
@@ -280,16 +547,15 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
                                         from_box=pixels(source.box))
                     continue
                 score = min(0.99, 0.66 + source.count / 1100 + (28 - color_error) / 185)
-                return _result("candidate", "Similar foreground disappeared and reappeared elsewhere", round(score, 3),
-                               from_box=pixels(source.box), to_box=pixels(destination.box), alignment=list(shift), **geometry)
+                return candidate("Similar foreground disappeared and reappeared elsewhere", score, source.box,
+                                 to_box=pixels(destination.box))
     if has_shared_background:
         for box, returned, original in _exposed_footprints(old_material, current_view.exposed, changed, bed):
             if carriage_crossed(box) or (xy > 20 and optical_change > 0.07):
                 uncertain = _result("unavailable", "Carriage motion obscures the earlier material", from_box=pixels(box))
                 continue
-            return _result("candidate", "The calibrated bare plate is visible where material was present",
-                           round(returned / original, 3), from_box=pixels(box), returned_pixels=returned,
-                           previous_pixels=original, alignment=list(shift), **geometry)
+            return candidate("The calibrated bare plate is visible where material was present", returned / original,
+                             box, returned_pixels=returned, previous_pixels=original)
     if lost:
         source = max(lost, key=lambda region: region.count)
         x0, y0, x1, y1 = source.box
@@ -298,10 +564,11 @@ def compare_poses(image: Image.Image, previous: Image.Image, head: tuple, old_he
                 return _result("unavailable", "A single disappearing region needs a more stable toolhead view",
                                from_box=pixels(source.box), alignment=list(shift))
             score = min(0.86, 0.56 + source.count / 1600 + (source.contrast - 32) / 230)
-            return _result("candidate", "A foreground region disappeared from its previous position", round(score, 3),
-                           from_box=pixels(source.box), alignment=list(shift), **geometry)
+            return candidate("A foreground region disappeared from its previous position", score, source.box)
     if uncertain is not None:
         return uncertain
     if widespread:
         return _result("unavailable", "Widespread change without a localized disappearance")
+    if pigment_check and pigment_check["status"] == "unavailable":
+        return pigment_check
     return _result("clear", "No stable foreground disappearance was detected", 0.0, alignment=list(shift), **geometry)

@@ -14,6 +14,8 @@ All detectors run on CPU with NumPy and Pillow. A `candidate` is a frame to revi
 
 With a configured empty-bed calibration, both temporal detectors use the plate outline registered in the current frame. The spaghetti detector looks for irregular strands with exposed plate visible between them. The displacement check compares overlapping views of the earlier material and can identify the bare plate where a part previously stood. Each detector abstains if the relevant area cannot be compared.
 
+The displacement check can also follow a coloured piece that slides across its previous footprint or turns in place. It matches both changing edges and checks the bare plate around them. A moving carriage can still allow a comparison when the earlier footprints stay visible at the same plate positions. A covered piece or a local disagreement with the plate alignment can make the result inconclusive.
+
 The current one-minute interval provides a low-load record. Short failures can happen between samples, and normal motion may make successive frames unsuitable for comparison. Confirmed examples and false alarms should be reviewed by print, since adjacent frames share the same conditions. Spaghetti has been observed in a historical failure clip. The displacement comparison has also been checked on filmed post-print removals. Measuring its sensitivity to spontaneous detachment requires labeled failures during printing.
 
 ## Run locally

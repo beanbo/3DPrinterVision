@@ -1,11 +1,13 @@
 from copy import deepcopy
 import json
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
 
 from printervision.detachment import detect_detachment
+from printervision.geometry import BedView
 
 
 def printer(layer=12):
@@ -25,6 +27,34 @@ def view(parts=(), exposure=0, moved_head=False):
     for bounds, value in parts:
         draw.rounded_rectangle(bounds, radius=6, fill=(value + exposure,) * 3)
     return image
+
+
+def registered_scene(*, shift=0, angle=0, compact=False, moved_head=False, covered=False, neutral=None):
+    image = view(moved_head=moved_head)
+    draw = ImageDraw.Draw(image)
+    pigment = np.zeros((180, 320), dtype=bool)
+    foreground = pigment.copy()
+    exposed = ~foreground
+    bounds = (180 + shift, 248, 260 + shift, 278)
+    if compact:
+        bounds = (201 + shift, 244, 239 + shift, 282)
+    if covered:
+        draw.rectangle((174, 241, 270, 284), fill=(24, 25, 27))
+        exposed[120:143, 87:136] = False
+    else:
+        mask = Image.new("1", image.size)
+        ImageDraw.Draw(mask).rectangle(bounds, fill=1)
+        if angle:
+            mask = mask.rotate(angle, center=(220 + shift, 263))
+        image.paste((210, 108, 61), mask=mask)
+        pigment = np.asarray(mask.resize((320, 180), Image.Resampling.NEAREST))
+        foreground |= pigment
+    if neutral:
+        draw.rectangle((360, 232, 405, 254), fill=(170,) * 3 if neutral == "visible" else (25,) * 3)
+        exposed[116:128, 180:203] = False
+        foreground[116:127, 180:202] = neutral == "visible"
+    evidence = {"reference": "registered.jpg", "polygon": [(30, 216), (600, 210), (525, 335), (42, 336)]}
+    return image, BedView(image.size, evidence, foreground, pigment, np.zeros((*pigment.shape, 2)), exposed & ~foreground)
 
 
 class DetachmentTests(unittest.TestCase):
@@ -76,6 +106,82 @@ class DetachmentTests(unittest.TestCase):
         result = detect_detachment(dark, view([self.part]), printer(13), printer())
         self.assertEqual(result["status"], "unavailable")
         self.assertIn("dark", result["reason"])
+
+    def test_registered_coloured_footprint_can_shift_with_most_pixels_still_overlapping(self):
+        old, ov = registered_scene()
+        current = printer(13)
+        current["head"]["x"] += 66
+        image, cv = registered_scene(shift=10, moved_head=True)
+        answer = detect_detachment(image, old, current, printer(), (cv, ov))
+        self.assertEqual(answer["status"], "candidate", answer)
+        self.assertEqual(answer["evidence"]["footprint_shift_px"], [10, 0])
+        self.assertLess(answer["evidence"]["to_box"][0], answer["evidence"]["from_box"][2])
+        json.dumps(answer, allow_nan=False)
+
+    def test_changed_carriage_can_compare_only_when_all_previous_material_stays_visible(self):
+        current = printer(13)
+        current["head"]["x"] += 66
+        old, ov = registered_scene(neutral="visible")
+        for neutral, expected in (("visible", "clear"), ("covered", "unavailable")):
+            with self.subTest(neutral=neutral):
+                image, cv = registered_scene(moved_head=True, neutral=neutral)
+                answer = detect_detachment(image, old, current, printer(), (cv, ov))
+                self.assertEqual(answer["status"], expected, answer)
+
+    def test_covered_coloured_footprint_remains_inconclusive(self):
+        old, ov = registered_scene()
+        image, cv = registered_scene(covered=True)
+        answer = detect_detachment(image, old, printer(13), printer(), (cv, ov))
+        self.assertEqual(answer["status"], "unavailable", answer)
+
+    def test_registered_elongated_piece_turns_around_its_existing_center(self):
+        old, ov = registered_scene()
+        image, cv = registered_scene(angle=32)
+        answer = detect_detachment(image, old, printer(13), printer(), (cv, ov))
+        self.assertEqual(answer["status"], "candidate", answer)
+        self.assertAlmostEqual(answer["evidence"]["rotation_degrees"], 32, delta=3)
+
+    def test_corner_orientation_can_show_a_compact_piece_turning_in_place(self):
+        old, ov = registered_scene(compact=True)
+        image, cv = registered_scene(compact=True, angle=35)
+        answer = detect_detachment(image, old, printer(13), printer(), (cv, ov))
+        self.assertEqual(answer["status"], "candidate", answer)
+        self.assertEqual(answer["evidence"]["contour_symmetry_degrees"], 90)
+        self.assertAlmostEqual(answer["evidence"]["rotation_degrees"] % 90, 35, delta=4)
+
+    def test_alignment_from_rim_cannot_displace_an_optically_stationary_piece(self):
+        image, current_view = registered_scene()
+
+        def shifted(old, new, bed):
+            return np.roll(old, 5, axis=0), (0, 5), 1.0
+
+        with patch("printervision.detachment._align", side_effect=shifted):
+            answer = detect_detachment(image, image, printer(13), printer(), (current_view, current_view))
+        self.assertEqual(answer["status"], "unavailable", answer)
+        self.assertIn("alignment", answer["reason"])
+
+    def test_bad_rim_fit_requires_independent_texture_for_a_local_alert(self):
+        old, ov = registered_scene()
+        moved, cv = registered_scene(shift=14)
+        generator = np.random.default_rng(907)
+        grain = generator.integers(30, 94, (360, 640), dtype=np.uint8)
+
+        def surface(image, texture):
+            rgb = np.asarray(image).copy()
+            exposed = (rgb[:, :, 0] == rgb[:, :, 2]) & (rgb[:, :, 0] < 75)
+            rgb[exposed] = texture[exposed, None]
+            return Image.fromarray(rgb)
+
+        with patch("printervision.detachment._align", side_effect=lambda a, b, mask: (a, (0, 0), 20.0)):
+            before = surface(old, grain)
+            visible = detect_detachment(surface(moved, grain), before, printer(13), printer(), (cv, ov))
+            self.assertEqual(visible["status"], "candidate", visible)
+            self.assertGreaterEqual(visible["evidence"]["texture_anchors"], 6)
+            different = surface(moved, generator.permutation(grain, axis=1))
+            rejected = detect_detachment(different, before, printer(13), printer(), (cv, ov))
+            self.assertEqual(rejected["status"], "unavailable", rejected)
+            steady = detect_detachment(before, before, printer(13), printer(), (ov, ov))
+            self.assertEqual(steady["status"], "unavailable", steady)
 
     def test_stale_inactive_or_different_job_is_unavailable(self):
         old, actual = view([self.part]), view()
